@@ -435,16 +435,32 @@ if(HARDWARE_TARGET STREQUAL "RP2040_PIZERO")
         DISPLAY_DVI
         NES_DVI_MODE=PIO_DVI_${DVI_MODE})
     target_link_libraries(infoNES pio_dvi hardware_i2c)
-    # Console on USB CDC only, for now. Not also on UART0: a stats line at
-    # 115200 baud blocks core 0 for ~20 ms, a dropped frame each time (and the
-    # emulator races the beam). Once the native USB port becomes a USB host
-    # for gamepads, the console moves to UART and the stats must get shorter
-    # or rarer.
-    pico_enable_stdio_usb(infoNES 1)
+    # The native USB port is either a host for gamepads and keyboards (the
+    # default) or the console (USB CDC), never both: there is RAM for one.
+    # The gamepad build has no console at all - not on UART0 either, which
+    # would also cost a dropped frame per stats line (a line at 115200 baud
+    # blocks core 0 for ~20 ms while the emulator races the beam). Flashing it
+    # takes BOOTSEL. -DPIZERO_USB_GAMEPAD=OFF gives the console build, with
+    # the console keys (pizero_pads.c) and the 1200 baud reset to BOOTSEL.
+    option(PIZERO_USB_GAMEPAD "RP2040_PIZERO: USB port is a gamepad host (OFF: USB console)" ON)
     pico_enable_stdio_uart(infoNES 0)
-    # no reset interface on the CDC device: ~0.6 KB of RAM. picotool can't
-    # reboot it into BOOTSEL then; hold BOOTSEL while plugging in instead.
-    target_compile_definitions(infoNES PRIVATE PICO_STDIO_USB_ENABLE_RESET_VIA_VENDOR_INTERFACE=0)
+    if(PIZERO_USB_GAMEPAD)
+        pico_enable_stdio_usb(infoNES 0)
+        target_sources(infoNES PRIVATE
+            ${CMAKE_CURRENT_LIST_DIR}/pizero/usb_host/usb_pad.c
+            ${CMAKE_CURRENT_LIST_DIR}/pizero/usb_host/hidparser/hidparser.c)
+        target_include_directories(infoNES PRIVATE ${CMAKE_CURRENT_LIST_DIR}/pizero/usb_host)
+        target_compile_definitions(infoNES PRIVATE
+            PIZERO_USB_GAMEPAD CFG_TUSB_CONFIG_FILE="tusb_config.h")
+        target_link_libraries(infoNES tinyusb_host)
+        message("USB port            : gamepad host (no console)")
+    else()
+        pico_enable_stdio_usb(infoNES 1)
+        # no reset interface on the CDC device: ~0.6 KB of RAM. picotool can't
+        # reboot it into BOOTSEL then, but a 1200 baud open still does.
+        target_compile_definitions(infoNES PRIVATE PICO_STDIO_USB_ENABLE_RESET_VIA_VENDOR_INTERFACE=0)
+        message("USB port            : console (USB CDC)")
+    endif()
     message("DVI mode            : ${DVI_MODE} MHz")
 endif()
 

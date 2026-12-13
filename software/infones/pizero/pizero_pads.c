@@ -28,6 +28,10 @@
 
 #include "nes_pad.pio.h"
 
+#ifdef PIZERO_USB_GAMEPAD
+#include "usb_pad.h"
+#endif
+
 /* -------------------------- NES / SNES pads (PIO) ------------------------- */
 
 #define MAX_PADS 2
@@ -257,12 +261,19 @@ void pizero_pads_init(void) {
   nes_pad_init(pio1, 5, 9, 6);
   nes_pad_init(pio1, 10, 11, 12);
   mini_init(2, 3);
+#ifdef PIZERO_USB_GAMEPAD
+  usb_pad_init();
+#endif
 }
 
 void pizero_pads_poll(void) {
   nes_pad_poll();
   mini_poll();
+#ifdef PIZERO_USB_GAMEPAD
+  usb_pad_task();       // the USB port is a host: no console keys
+#else
   console_poll();
+#endif
 }
 
 void pizero_pads_mid(void) {
@@ -270,8 +281,13 @@ void pizero_pads_mid(void) {
 }
 
 uint32_t pizero_pads_read(int player) {
-  // player 1: the first NES pad, the NES Mini pad (and USB, later)
+  // player 1: the first NES pad, the NES Mini pad, and USB pads and
+  // keyboards (or, in the console build, the console keys)
+#ifdef PIZERO_USB_GAMEPAD
+  if(player == 0) return nes_pad_bits(0) | mini_bits | usb_pad_buttons();
+#else
   if(player == 0) return nes_pad_bits(0) | mini_bits | console_bits();
+#endif
   return nes_pad_bits(1);
 }
 

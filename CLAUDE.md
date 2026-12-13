@@ -626,7 +626,21 @@ beam. Driven entirely from the console (keys below), the monitor unwatched.
 ```bash
 cmake .. -DPICO_BOARD=waveshare_rp2040_pizero -DHARDWARE_TARGET=RP2040_PIZERO
 #        [-DDVI_MODE=315|360|384]   default 252
+#        [-DPIZERO_USB_GAMEPAD=OFF] console build, see below
 ```
+
+**Two builds, because the native USB port can only be one thing**, and RAM
+has room for one USB stack:
+
+| | `PIZERO_USB_GAMEPAD=ON` (default) | `OFF` |
+|---|---|---|
+| USB port | host: USB gamepads and keyboards | USB CDC console |
+| console | **none** — no UART either | stats every 5 s, console keys |
+| flashing | hold BOOTSEL | 1200 baud open, then `picotool load -x` |
+| heap left | ~5.7 KB | ~2.3 KB |
+
+No UART in the gamepad build on purpose: nobody reads it, and a stats line at
+115200 baud blocks core 0 for ~20 ms, a dropped frame each time.
 
 | | |
 |---|---|
@@ -634,7 +648,8 @@ cmake .. -DPICO_BOARD=waveshare_rp2040_pizero -DHARDWARE_TARGET=RP2040_PIZERO
 | SD card | spi0, SCK 18 / MOSI 19 / MISO 20 / CS 21, a bus of its own |
 | NES/SNES pads | PIO1: clock/latch/data GP5/9/6 and GP10/11/12, 5 V (as pico-infonesPlus) |
 | NES Mini pad | I2C1, SDA GP2 / SCL GP3 |
-| Console | USB CDC only, for now (a 1200 baud open drops it into BOOTSEL, so `picotool load -x` needs no button) |
+| USB pads, keyboards | native USB port, TinyUSB host (gamepad build) |
+| Console | USB CDC (console build only; a 1200 baud open drops it into BOOTSEL, so `picotool load -x` needs no button) |
 | LED | none: GP25 is an HDMI lane, so `HAS_LED` keeps `main.cpp` off it |
 
 **The driver** is galagino's `galagino_pico_common/pio_dvi` (same author),
@@ -732,11 +747,21 @@ Three things that each killed the picture, worth knowing before touching this:
   every one cost a frame and 224 late rows. Only USB CDC is enabled now.
 
 Known gaps:
-- **No USB gamepad yet.** Galagino's `usb_host/usb_input.c` + `hidparser` is
-  the plan; its BUTTON_* bits need the NES A/B split, as `pizero_pads.c` did.
-- **RAM**: ~2.1 KB left for the heap with USB CDC in (nothing mallocs
-  today). TinyUSB host will need room: the 16-row ring (8 KB) is the knob, at
-  the cost of lead. `-DDVI_MODE=315` or higher would buy CPU, not RAM.
+- **USB gamepads: built, not yet tried with a pad.** `pizero/usb_host/usb_pad.c`
+  is galagino's `usb_input.c` with the NES A/B split: a pad's A and X are NES
+  A, B and Y are NES B (as the SNES pads on PIO1); generic HID pads by button
+  number, even A and odd B (right face button A, bottom B on both the
+  DirectInput and the SNES-clone numbering); known SNES clones by galagino's
+  measured byte maps; keyboards arrows, X/Ctrl A, Z/Alt B, Space/Shift
+  Select, Enter Start. Polled from `pizero_pads_poll()`, so once a frame in
+  the game and the menu. Enumeration on plug-in may stall core 0 briefly.
+- **The HID parser allocates with malloc** (`hidparser.c`, `DYNAMIC` unless
+  `HIDPARSER_STATIC`): galagino's static pools are 4.3 KB, mostly for size
+  infos and collection paths that only live during a parse. Every acquire
+  is now checked and a failure is `HID_PARSE_OutOfMemory` — the pad stays
+  dead, the machine doesn't (the original `memset` a NULL). The filter keeps
+  only the axes, hat, d-pad and buttons 1–10, so a pad's parsed descriptor
+  is ~1 KB of heap while it is plugged in.
 
 ### Waveshare Pico LCD 1.3" button mapping
 
