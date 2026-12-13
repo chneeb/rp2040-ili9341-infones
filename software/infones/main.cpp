@@ -428,6 +428,8 @@ bool isFatalError = false;
 /* SELECT + START was pressed: InfoNES_Menu() ends the game rather than
  * restarting it, and main() shows the ROM menu again. */
 static bool quitToMenu = false;
+/* InfoNES_Menu() could not load the current ROM and ended InfoNES_Main(). */
+static bool romLoadFailed = false;
 /* When true, ROM data is being served from the read-only flash FAT image
  * (drivers/flashfs). menu.cpp uses this to skip the ROMINFOFILE write and
  * the watchdog reboot — the flash image can't be written, and we don't need
@@ -1822,8 +1824,10 @@ int InfoNES_Menu()
         if (!isFatalError)
             return -1;
     }
-    loadAndReset();
-    return 0;
+    /* A ROM that cannot be loaded must not be run: InfoNES_Cycle() would
+     * execute whatever the ROM pointers happen to hold. */
+    romLoadFailed = !loadAndReset();
+    return romLoadFailed ? -1 : 0;
 }
 
 
@@ -2412,6 +2416,24 @@ int main()
             // try ROM if fatal error
             if(isFatalError){
                 romSelector_.init(NES_FILE_ADDR);
+                /* No SD card and nothing playable in flash (never written,
+                 * or erased): say so instead of running the emulator on
+                 * nothing, which crashed. The fatal error screen waits for
+                 * START and reboots, to pick up a card inserted meanwhile. */
+                if (!romSelector_.getCurrentROM() || romLoadFailed)
+                {
+                    /* the mount error itself is already on the console; the
+                     * menu's screen has 31 columns for this */
+#if SDCARD_PIN_SPI0_CS >= 0
+                    snprintf(ErrorMessage, ERRORMESSAGESIZE, romLoadFailed
+                             ? "No SD card, bad ROM in flash" : "No SD card, no ROM in flash");
+#else   /* no slot: the ROM can only come from picotool */
+                    snprintf(ErrorMessage, ERRORMESSAGESIZE, romLoadFailed
+                             ? "Bad ROM in flash" : "No ROM in flash");
+#endif
+                    printf("%s\n", ErrorMessage);
+                    menu(NES_FILE_ADDR, ErrorMessage, true);   // never returns
+                }
                 applyRegionTiming(romSelector_.getCurrentROM());
                 AUDIO_CORE_START();
                 InfoNES_Main();

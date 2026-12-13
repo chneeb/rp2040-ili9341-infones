@@ -324,12 +324,27 @@ void displayRoms(Frens::RomLister romlister, int startIndex)
 void DisplayFatalError(char *error)
 {
     ClearScreen(screenBuffer, bgcolor);
+    DWORD PAD1_Latch;
     putText(0, 0, "Fatal error:", fgcolor, bgcolor);
     putText(1, 3, error, fgcolor, bgcolor);
+#if SDCARD_PIN_SPI0_CS >= 0
+    putText(0, ENDROW, "Insert an SD card, press START.", fgcolor, bgcolor);
+#else
+    putText(0, ENDROW, "Load one with picotool.", fgcolor, bgcolor);
+#endif
     while (true)
     {
         auto frameCount = InfoNES_LoadFrame();
         DrawScreen(-1);
+        RomSelect_PadState(&PAD1_Latch);
+        if (PAD1_Latch & _START)
+        {
+            /* A plain reboot, not watchdog_enable(): main() then mounts the
+             * card and shows the menu rather than resuming the last ROM. */
+            printf("Rebooting to retry the SD card\n");
+            watchdog_reboot(0, 0, 0);
+            while (true) tight_loop_contents();
+        }
     }
 }
 

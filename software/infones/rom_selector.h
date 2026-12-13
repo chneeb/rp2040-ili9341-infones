@@ -28,6 +28,11 @@ public:
     void init(uintptr_t addr)
     {
         auto *p = reinterpret_cast<const uint8_t *>(addr);
+        /* Called again on every pass of main()'s no-SD loop, so nothing of
+         * an earlier call may survive except the TAR index that
+         * SELECT+LEFT/RIGHT moved (kept, clamped to the new archive). */
+        singleROM_ = nullptr;
+        entries_.clear();
         if (checkNESMagic(p))
         {
             singleROM_ = p;
@@ -36,6 +41,10 @@ public:
         }
 
         entries_ = parseTAR(p, checkNESMagic);
+        if (selectedIndex_ >= static_cast<int>(entries_.size()))
+        {
+            selectedIndex_ = 0;
+        }
         printf("%zd ROMs.\n", entries_.size());
         for (auto &e : entries_)
         {

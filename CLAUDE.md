@@ -238,7 +238,7 @@ which runs 20% fast with nothing on screen to explain why.
 1. At startup, `initSDCard()` is called if `SDCARD_PIN_SPI0_CS >= 0` (i.e., on targets with an SD slot). `isFatalError` is set to `!initSDCard()`.
 2. On WAVESHARE_LCD13 (no SD slot), `isFatalError = true` always — the flash ROM at `NES_FILE_ADDR` is used directly.
 3. If `watchdog_enable_caused_reboot() && !isFatalError`: read `/currentloadedrom.txt` from SD card for the ROM path and start the emulator immediately.
-4. Otherwise: show the file-browser menu (`menu()`). If `isFatalError` (no SD card), the menu falls through to run the flash ROM.
+4. Otherwise: show the file-browser menu (`menu()`). If `isFatalError` (no SD card), the flash ROM (or TAR archive) at `NES_FILE_ADDR` runs instead — **if there is one**. With nothing playable there, or a ROM `loadAndReset()` rejects (`romLoadFailed`), `main()` shows the menu's fatal error screen ("No SD card, no ROM in flash"; "No ROM in flash" on WAVESHARE_LCD13, which has no slot), and START reboots to retry the card. Until 2026-12-13 `InfoNES_Menu()` ignored a failed load and the emulator ran on whatever the ROM pointers held: the board hung, USB included. `ROMSelector::init()` now also clears the previous call's ROM, since main()'s no-SD loop calls it on every pass.
 5. `menu()` never returns — when a game is selected it writes the path to `/currentloadedrom.txt` and calls `watchdog_reboot()`.
 6. **SELECT + START quits to the menu**: SRAM is saved, `quitToMenu` makes the
    next `InfoNES_Menu()` return -1, `InfoNES_Main()` returns, and `main()`
@@ -737,8 +737,6 @@ Known gaps:
 - **RAM**: ~2.1 KB left for the heap with USB CDC in (nothing mallocs
   today). TinyUSB host will need room: the 16-row ring (8 KB) is the knob, at
   the cost of lead. `-DDVI_MODE=315` or higher would buy CPU, not RAM.
-- **No SD card hangs the board** (USB gone too): the flash-ROM fallback runs
-  with nothing at `NES_FILE_ADDR`. Not specific to this target.
 
 ### Waveshare Pico LCD 1.3" button mapping
 
