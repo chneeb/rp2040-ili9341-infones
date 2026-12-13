@@ -29,7 +29,14 @@
 #include "InfoNES_pAPU.h"
 
 //#include <dvi/dvi.h>
+#ifdef DISPLAY_DVI
+#include "pizero_dvi.h"
+#else
 #include <tusb.h>
+#endif
+#ifdef CONTROLLER_PIZERO
+#include "pizero_pads.h"
+#endif
 // #include "gamepad.h"
 #include "rom_selector.h"
 #include "menu.h"
@@ -81,6 +88,10 @@
 #define    DISPLAY_ADDRESS_MODE DCS_ADDRESS_MODE_RGB | DCS_ADDRESS_MODE_SWAP_XY | DCS_ADDRESS_MODE_MIRROR_Y
 #endif
 
+#ifndef DISPLAY_ADDRESS_MODE
+#define    DISPLAY_ADDRESS_MODE 0   /* no LCD (RP2040_PIZERO): never sent */
+#endif
+
 #ifdef HARDWARE_TARGET_WAVESHARE_LCD13
 /* Waveshare Pico LCD 1.3" (ST7789 240x240) corrections:
  *   DISPLAY_ADDRESS_MODE: MX|MV (0x60) — 90° rotation with horizontal mirror for correct
@@ -117,7 +128,7 @@
 #include "audio.h"
 #include "FrensHelpers.h"
 #include "NesRegion.h"
-#ifdef I2S_AUDIO
+#if defined(I2S_AUDIO) || defined(HDMI_AUDIO)
 #include "i2s_output.h"
 #ifndef I2S_GAIN_PERCENT
 #define I2S_GAIN_PERCENT 100
@@ -200,7 +211,12 @@ static void nunchuck_init();
 static bool nunchuck_read(uint8_t data[8]);
 #endif
 
+#ifdef PICO_DEFAULT_LED_PIN
 const uint LED_PIN = PICO_DEFAULT_LED_PIN;
+#define HAS_LED 1
+#else
+#define HAS_LED 0   /* RP2040-PiZero: GP25 is an HDMI lane */
+#endif
 
 // static hagl_backend_t *display;
 // InfoNES always renders 256px wide.  For 320-wide targets the scaling loop writes
@@ -394,7 +410,9 @@ struct AudioRingBuffer {
     }
 };
 
+#ifndef HDMI_AUDIO
 AudioRingBuffer audioRing;
+#endif
 
 
 // #ifndef DVICONFIG
@@ -407,6 +425,9 @@ AudioRingBuffer audioRing;
 // util::ExclusiveProc exclProc_;
 char *ErrorMessage;
 bool isFatalError = false;
+/* SELECT + START was pressed: InfoNES_Menu() ends the game rather than
+ * restarting it, and main() shows the ROM menu again. */
+static bool quitToMenu = false;
 /* When true, ROM data is being served from the read-only flash FAT image
  * (drivers/flashfs). menu.cpp uses this to skip the ROMINFOFILE write and
  * the watchdog reboot — the flash image can't be written, and we don't need
@@ -487,8 +508,17 @@ namespace
 // #define CC(x) (((x>>12)&15))|(((x>>8)&15)<<4)|(((x>>4)&15)<<8)|(((x)&15)<<12)
 
 // #define CC(x) ((((x >> 11) & 31) << 0) | (((x >> 5) & 63) << 5) | (((x >> 0) & 31) << 11))
+#ifdef DISPLAY_DVI
+/* HDMI: InfoNES renders palette indices (NesPalette below, 1..64) and
+ * pio_dvi's palette holds the colours, built from this table unmasked (the
+ * mask the LCD builds apply moves the colours further from the 2C02's). */
+#define CC(x) (x)
+#define NES_PALETTE_TABLE NesPaletteColours
+#else
 #define CC(x) (x & 32767)
-const WORD __not_in_flash_func(NesPalette)[64] = {
+#define NES_PALETTE_TABLE NesPalette
+#endif
+const WORD __not_in_flash_func(NES_PALETTE_TABLE)[64] = {
     /*
     CC(0x39ce), CC(0x1071), CC(0x0015), CC(0x2013), CC(0x440e), CC(0x5402), CC(0x5000), CC(0x3c20),
     CC(0x20a0), CC(0x0100), CC(0x0140), CC(0x00e2), CC(0x0ceb), CC(0x0000), CC(0x0000), CC(0x0000),
@@ -510,7 +540,18 @@ CC(0xFFFF),CC(0x3FAF),CC(0xBFC6),CC(0x5FD6),CC(0x3FFE),CC(0x3BFE),CC(0xF6FD),CC(
 CC(0x34FF),CC(0xF4E7),CC(0x97AF),CC(0xF9B7),CC(0xFE9F),CC(0x0000),CC(0x0000),CC(0x0000),
 
 
-};    
+};
+#ifdef DISPLAY_DVI
+/* Shifted by one: InfoNES clears a line to a raw 0 when the screen is off
+ * (and the menu clears with it too), which the LCDs show as black, so on
+ * HDMI index 0 is black and the NES colours are 1..64. */
+const WORD __not_in_flash_func(NesPalette)[64] = {
+     1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15, 16,
+    17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+    33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48,
+    49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64,
+};
+#endif    
 
 
 uint32_t getCurrentNVRAMAddr()
@@ -634,7 +675,9 @@ void InfoNES_PadState(DWORD *pdwPad1, DWORD *pdwPad2, DWORD *pdwSystem)
             }
             if (pushed & START)
             {
+                /* SELECT + START: back to the ROM menu (see InfoNES_Menu) */
                 saveNVRAM();
+                quitToMenu = true;
                 reset = true;
             }
             if (pushed & A)
@@ -690,11 +733,18 @@ void InfoNES_PadState(DWORD *pdwPad1, DWORD *pdwPad2, DWORD *pdwSystem)
 
     auto &dst = i == 0 ? *pdwPad1 : *pdwPad2;
     if (i != 0) {
+#ifdef CONTROLLER_PIZERO
+        dst = pizero_pads_read(1);    /* the second NES/SNES pad */
+#else
         dst = 0;
+#endif
         continue;
     }
     int v=0;
-#ifdef CONTROLLER_NUNCHUCK
+#ifdef CONTROLLER_PIZERO
+    pizero_pads_poll();
+    v = pizero_pads_read(0);
+#elif defined(CONTROLLER_NUNCHUCK)
     if (!(b7 & 0x01)) v |= _UP;
     if (!(b6 & 0x40)) v |= _DOWN;
     if (!(b7 & 0x02)) v |= _LEFT;
@@ -744,7 +794,9 @@ void InfoNES_PadState(DWORD *pdwPad1, DWORD *pdwPad2, DWORD *pdwSystem)
             }
             if (pushed & _START)
             {
+                /* SELECT + START: back to the ROM menu (see InfoNES_Menu) */
                 saveNVRAM();
+                quitToMenu = true;
                 reset = true;
             }
             if (pushed & _AA)
@@ -842,13 +894,22 @@ void InfoNES_SoundClose()
 
 int __not_in_flash_func(InfoNES_GetSoundBufferSize)()
 {
+#ifdef HDMI_AUDIO
+   /* Never short: nes_dvi_audio() takes everything, and drops what the HDMI
+    * ring has no room for rather than holding up the emulator, which is
+    * paced by the picture alone. */
+   return 4096;
+#else
    return audioRing.writable_size();
+#endif
 }
 
 #define TARGET_LATENCY_SAMPLES 1500 // Approx 2 frames of audio at 22050Hz
 
 /* Scratch the mix is built in before going to the ring. */
+#ifndef HDMI_AUDIO
 static audio_sample_t audio_scratch[AUDIO_BUF_SIZE];
+#endif
 
 /*
  *  call from InfoNES_pAPUHsync
@@ -861,6 +922,27 @@ void __not_in_flash_func(InfoNES_SoundOutput)(int samples, BYTE *wave1, BYTE *wa
      * otherwise hang waiting for core1 to drain. */
     return;
 #endif
+#ifdef HDMI_AUDIO
+    /* Mixed as for I2S below, a sample at a time to the HDMI resampler. No
+     * throttle: the picture paces the emulator here (pizero_dvi.cpp). */
+    for (int i = 0; i < samples; i++)
+    {
+        int pulses = (wave1[i] * 15 + 127) / 255 + (wave2[i] * 15 + 127) / 255;
+        int tri    = (wave3[i] * 15 + 127) / 255;
+        int noise  = (wave4[i] * APU_MIX_NOISE_PERCENT) / 100;
+        int dpcm   = wave5[i] * 2;
+        int tnd = 3 * tri + 2 * noise + dpcm;
+        if (pulses > 30) pulses = 30;
+        if (tnd > 202) tnd = 202;
+        int sum = apuMix.pulse[pulses] + apuMix.tnd[tnd];
+        static int32_t dc_acc = 0;    /* see the I2S branch */
+        dc_acc += (((int32_t)sum << 8) - dc_acc) >> 7;
+        int v = ((sum - (dc_acc >> 8)) * I2S_GAIN_PERCENT) / 100;
+        if (v > 32767) v = 32767; else if (v < -32768) v = -32768;
+        nes_dvi_audio((int16_t)v);
+    }
+    return;
+#else
     static int test_i=0;
 
     SoundOutputBuilding = true;
@@ -943,6 +1025,7 @@ void __not_in_flash_func(InfoNES_SoundOutput)(int samples, BYTE *wave1, BYTE *wa
     }
 
     SoundOutputBuilding = false;
+#endif /* HDMI_AUDIO */
 }
 
 
@@ -1041,10 +1124,12 @@ void st7789_infones_frame_timing_register_init()
 }
 
 
+#if HAS_LED
 static void __not_in_flash_func(blink_led)(void)
 {
     gpio_xor_mask(1<<LED_PIN);
 }
+#endif
 /* Region timing. InfoNES itself has no PAL support — the core always runs 262
  * scanlines — so a PAL ROM would otherwise be paced at the NTSC rate and play
  * about 20% fast, music included. The platform layer corrects most of that
@@ -1087,7 +1172,12 @@ static void applyRegionTiming(const uint8_t *rom)
         nes_audio_rate      = NES_AUDIO_RATE_PAL;
     }
 
-#ifndef I2S_AUDIO
+#ifdef DISPLAY_DVI
+    /* The HDMI frame paces the emulator, so a PAL game needs a 50 Hz one:
+     * nes_frame_period_us is not used on this target. */
+    nes_dvi_set_50hz(nes_frame_period_us == NES_FRAME_PERIOD_PAL_US);
+#endif
+#if !defined(I2S_AUDIO) && !defined(HDMI_AUDIO)
     /* PWM: core1 was launched once at boot, so the rate is re-aimed in place.
      * Safe before core1 has run audio_init() — the rate is recorded and init
      * picks it up. */
@@ -1255,6 +1345,7 @@ static int __not_in_flash_func(i2s_pull)(int16_t *dst, int count)
 }
 #endif
 
+#ifndef HDMI_AUDIO   /* core 1 is the DVI driver's there */
 void __not_in_flash_func(core1_main)()
 {
     multicore_lockout_victim_init();
@@ -1295,6 +1386,7 @@ void __not_in_flash_func(core1_main)()
     }
 #endif
 }
+#endif /* !HDMI_AUDIO */
 
 #endif
 
@@ -1318,8 +1410,14 @@ int __not_in_flash_func(InfoNES_LoadFrame)()
 /*
  *. blink the led and control speed
  */
+#ifdef DISPLAY_DVI
+    /* Nothing to pace or present: the rows went to the HDMI ring as they
+     * were drawn, and drawing them waited for the picture (pizero_dvi.cpp). */
+    nes_dvi_stats();
+#else
     speed_control();
     present_frame();
+#endif
 
 /*
  *
@@ -1504,7 +1602,12 @@ void __not_in_flash_func(drawWorkMeter)(int line)
 
 void __not_in_flash_func(RomSelect_PreDrawLine)(int line)
 {
-#if DISPLAY_FRAME_BUFFER
+#ifdef DISPLAY_DVI
+#ifdef CONTROLLER_PIZERO
+    if (line == 120) pizero_pads_mid();
+#endif
+    RomSelect_SetLineBuffer(nes_dvi_line_buffer(line), 256);
+#elif DISPLAY_FRAME_BUFFER
     wait_for_row_sent(frame_row(line));
     RomSelect_SetLineBuffer(frame_row(line), 256);
 #else
@@ -1522,6 +1625,13 @@ void __not_in_flash_func(RomSelect_PreDrawLine)(int line)
  */
 void __not_in_flash_func(InfoNES_PreDrawLine)(int line)
 {
+#ifdef DISPLAY_DVI
+#ifdef CONTROLLER_PIZERO
+    if (line == 120) pizero_pads_mid();   /* the NES Mini pad's queued read */
+#endif
+    InfoNES_SetLineBuffer(nes_dvi_line_buffer(line), 256);
+    return;
+#endif
 #if DISPLAY_FRAME_BUFFER
     /* Before InfoNES renders into this row, make sure the frame still going
      * out has already been read from it. */
@@ -1547,6 +1657,10 @@ void __not_in_flash_func(InfoNES_PreDrawLine)(int line)
 
 void __not_in_flash_func(InfoNES_PostDrawLine)(int line)
 {
+#ifdef DISPLAY_DVI
+    nes_dvi_line_done(line);
+    return;
+#endif
 #if 0
 #if !defined(NDEBUG)
     util::WorkMeterMark(0xffff);
@@ -1697,6 +1811,17 @@ bool loadAndReset()
 int InfoNES_Menu()
 {
     // InfoNES_Main() のループで最初に呼ばれる
+    /* Called first, and again after every PAD_SYS_QUIT. -1 ends InfoNES_Main(),
+     * and main() then shows the ROM menu; 0 (re)starts the current ROM, which
+     * is what SELECT+LEFT/RIGHT want after stepping through a TAR archive.
+     * Without an SD card (isFatalError) there is no menu to go back to, so
+     * SELECT+START restarts the game there instead. */
+    if (quitToMenu)
+    {
+        quitToMenu = false;
+        if (!isFatalError)
+            return -1;
+    }
     loadAndReset();
     return 0;
 }
@@ -1812,9 +1937,13 @@ static bool nunchuck_read(uint8_t data[8]) {
 #endif /* CONTROLLER_NUNCHUCK */
 
 static void key_init() {
+#if HAS_LED
     gpio_init(25);
     gpio_set_dir(25, GPIO_OUT);
-#ifdef CONTROLLER_NUNCHUCK
+#endif
+#ifdef CONTROLLER_PIZERO
+    pizero_pads_init();
+#elif defined(CONTROLLER_NUNCHUCK)
     nunchuck_init();
 #elif defined(CONTROLLER_GPIO_BUTTONS)
     /* Waveshare Pico LCD 1.3" — all buttons/joystick active low, enable internal pull-ups. */
@@ -1957,6 +2086,14 @@ void display_clear()
     }
 }
 
+/* The SD card's driver leaves its own rate on the bus; where the LCD shares
+ * it, put the LCD's back. No LCD, nothing to restore. */
+#ifdef DISPLAY_DVI
+#define RESTORE_DISPLAY_BAUDRATE() ((void)0)
+#else
+#define RESTORE_DISPLAY_BAUDRATE() spi_set_baudrate(DISPLAY_SPI_PORT, DISPLAY_SPI_CLOCK_SPEED_HZ)
+#endif
+
 bool initSDCard()
 {
     FRESULT fr;
@@ -1976,7 +2113,7 @@ bool initSDCard()
     {
         snprintf(ErrorMessage, ERRORMESSAGESIZE, "SD card mount error: %d", fr);
         printf("%s\n", ErrorMessage);
-        spi_set_baudrate(DISPLAY_SPI_PORT, DISPLAY_SPI_CLOCK_SPEED_HZ);
+        RESTORE_DISPLAY_BAUDRATE();
         return false;
     }
     printf("\n");
@@ -1986,7 +2123,7 @@ bool initSDCard()
     {
         snprintf(ErrorMessage, ERRORMESSAGESIZE, "Cannot change dir to / : %d", fr);
         printf("%s\n", ErrorMessage);
-        spi_set_baudrate(DISPLAY_SPI_PORT, DISPLAY_SPI_CLOCK_SPEED_HZ);
+        RESTORE_DISPLAY_BAUDRATE();
         return false;
     }
     // for f_getcwd to work, set
@@ -1997,7 +2134,7 @@ bool initSDCard()
     {
         snprintf(ErrorMessage, ERRORMESSAGESIZE, "Cannot get current dir: %d", fr);
         printf("%s\n", ErrorMessage);
-        spi_set_baudrate(DISPLAY_SPI_PORT, DISPLAY_SPI_CLOCK_SPEED_HZ);
+        RESTORE_DISPLAY_BAUDRATE();
         return false;
     }
     printf("Current directory: %s\n", str);
@@ -2013,13 +2150,13 @@ bool initSDCard()
         {
             snprintf(ErrorMessage, ERRORMESSAGESIZE, "Cannot create dir %s: %d", GAMESAVEDIR, fr);
             printf("%s\n", ErrorMessage);
-            spi_set_baudrate(DISPLAY_SPI_PORT, DISPLAY_SPI_CLOCK_SPEED_HZ);
+            RESTORE_DISPLAY_BAUDRATE();
             return false;
         }
     }
     // SD card init left SPI at CLK_FAST (30 MHz). Restore the display's
     // configured speed so display performance is not affected.
-    spi_set_baudrate(DISPLAY_SPI_PORT, DISPLAY_SPI_CLOCK_SPEED_HZ);
+    RESTORE_DISPLAY_BAUDRATE();
     return true;
 }
 
@@ -2068,19 +2205,25 @@ int main()
     errMSG[0] = selectedRom[0] = 0;
     ErrorMessage = errMSG;
 
+#ifdef DISPLAY_DVI
+    nes_dvi_set_clock();      /* the DVI mode's voltage and clk_sys */
+#else
 #ifdef OVERCLOCK_VREG
     vreg_set_voltage(VREG_VOLTAGE_1_20);
     sleep_ms(100);
 #endif
     set_sys_clock_khz(CPUFreqKHz, true);
+#endif
 
 
     stdio_init_all();
     key_init();
 
+#if HAS_LED
     gpio_init(LED_PIN);
     gpio_set_dir(LED_PIN, GPIO_OUT);
     gpio_put(LED_PIN, 1);
+#endif
 
 #ifdef SHARED_SPI_BUS
     /* On SHARED_SPI_BUS targets, SD card and touch controller share spi1 with the LCD.
@@ -2101,8 +2244,14 @@ int main()
     // display = hagl_init();
     // hagl_clear(display);
 
+#ifdef DISPLAY_DVI
+    /* HDMI from core 1, black until the first rows arrive */
+    nes_dvi_init(NesPaletteColours);
+    APU_Mute = 0;
+#else
     display_init();
     display_clear();
+#endif
 #ifdef ILI9341
     ili9341_infones_frame_timing_register_init();
     APU_Mute = 0;
@@ -2198,7 +2347,7 @@ int main()
     // 空サンプル詰めとく
     dvi_->getAudioRingBuffer().advanceWritePointer(255);
 #endif
-#if !defined(DISABLE_AUDIO) && !defined(I2S_AUDIO)
+#if !defined(DISABLE_AUDIO) && !defined(I2S_AUDIO) && !defined(HDMI_AUDIO)
     /* PWM audio keeps core1 for the whole run: audio_init() claims a DMA
      * channel and an IRQ handler, so it is not written to be re-entered.
      * I2S starts core1 per game instead — see audio_core_start(). */

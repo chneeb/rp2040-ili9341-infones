@@ -22,6 +22,9 @@
 // #include "wiipad.h"
 
 #include "font_8x8.h"
+#ifdef CONTROLLER_PIZERO
+#include "pizero_pads.h"
+#endif
 
 #ifdef SHARED_SPI_BUS
 /* Display DMA leaves CS LOW after each DrawScreen call. Any SD card access
@@ -114,7 +117,11 @@ void RomSelect_PadState(DWORD *pdwPad1, bool ignorepushed = false)
     static DWORD prevButtons{};
     int v=0;
 
-#ifdef CONTROLLER_NUNCHUCK
+#ifdef CONTROLLER_PIZERO
+    /* NES/SNES pads and the NES Mini pad, polled without waiting */
+    pizero_pads_poll();
+    v = pizero_pads_read(0);
+#elif defined(CONTROLLER_NUNCHUCK)
     /* NES Mini Classic clone — I2C already initialised by key_init() in main.cpp.
      * Buttons are active low. Byte layout per CLAUDE.md. */
     uint8_t nc[8] = {};
@@ -188,7 +195,10 @@ void RomSelect_PadState(DWORD *pdwPad1, bool ignorepushed = false)
 void RomSelect_DrawLine(int line, int selectedRow)
 {
     WORD fgcolor, bgcolor;
-    memset(WorkLineRom, 0, 640);
+    /* 32 columns of 8 pixels: 256 WORDs. It used to clear 640 bytes, past
+     * the end of a 256-wide line buffer (WAVESHARE_LCD13's, and the HDMI
+     * ring's rows on RP2040_PIZERO). */
+    memset(WorkLineRom, 0, SCREEN_COLS * FONT_CHAR_WIDTH * sizeof(WORD));
    
     for (auto i = 0; i < SCREEN_COLS; ++i)
     {
@@ -501,6 +511,18 @@ void menu(uintptr_t NES_FILE_ADDR, char *errorMessage, bool isFatal)
         auto index = selectedRow - STARTROW + firstVisibleRowINDEX;
         auto entries = romlister.GetEntries();
         selectedRomOrFolder = (romlister.Count() > 0) ? entries[index].Path : nullptr;
+#ifdef CONTROLLER_PIZERO
+        {
+            /* The selection on the console too, for driving the menu from
+             * it (console keys, pizero_pads.c) without a monitor. */
+            static const char *lastPrinted = nullptr;
+            if (selectedRomOrFolder != lastPrinted) {
+                lastPrinted = selectedRomOrFolder;
+                printf("menu: %s/%s (%d of %d)\n", romDir,
+                       selectedRomOrFolder ? selectedRomOrFolder : "-", index + 1, romlister.Count());
+            }
+        }
+#endif
         errorInSavingRom = false;
         DrawScreen(selectedRow);
         RomSelect_PadState(&PAD1_Latch);
@@ -619,7 +641,11 @@ void menu(uintptr_t NES_FILE_ADDR, char *errorMessage, bool isFatal)
                 {
                     // https://kevinboone.me/picoflash.html?i=1
                     // https://www.makermatrix.com/blog/read-and-write-data-with-the-pi-pico-onboard-flash/
+#ifndef DISPLAY_DVI
                     multicore_reset_core1(); // Stop Core 1 (Audio) safely before erasing/writing flash
+#endif
+                    /* RP2040_PIZERO: core 1 is the HDMI driver, entirely in
+                     * RAM, so it keeps running through the flash writes. */
                     display_deselect_for_sd();
                     printf("Start saving rom to flash memory\n");
                     // exclProc_.setProcAndWait(
