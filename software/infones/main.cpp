@@ -1,3 +1,4 @@
+#include "console_keys.h"
 #include <stdio.h>
 #include "pico/stdlib.h"
 #include "hardware/gpio.h"
@@ -574,44 +575,191 @@ uint32_t getCurrentNVRAMAddr()
 }
 
 
+/* Battery-backed cart RAM ($6000-$7fff, the 8 KB SRAM).
+ *
+ * With an SD card it goes to /SAVES/<rom>.sav (<rom> is the name the menu
+ * stored, without .nes). Before, the SD flow used the flash slots below
+ * NES_FILE_ADDR meant for the no-SD TAR archive, where every game is "the
+ * single ROM" and so got slot 0: all battery games shared one save, and an
+ * app installed by uf2loader over that flash erased it.
+ *
+ * Without a card (flash ROM or TAR archive) the flash slots stay: there each
+ * ROM of the archive has a fixed slot (getCurrentNVRAMAddr()).
+ *
+ * Written when it changes, not only on quit: the device is switched off far
+ * more often than quit. Once a second (nvram_tick(), from
+ * InfoNES_LoadFrame()) SRAM is hashed, and written when it differs from what
+ * is stored AND has not changed since the last check - a save the game made
+ * lands 1-2 s later, while a game that uses the RAM as scratch space
+ * (changing all the time) is not rewritten every second; it is saved on
+ * quit. A hash rather than an 8 KB shadow copy: the RP2040 has no RAM for one.
+ *
+ * On the card the file is written to a .tmp and swapped in, never over the
+ * .sav in place, so a power cut costs at worst a few seconds of progress
+ * (the Circle port's scheme; loading falls back to the .tmp). */
+
+static bool sdMounted = false;       /* set by main() */
+static bool nvramActive = false;     /* a battery game is loaded */
+static uint32_t nvramStoredHash, nvramLastHash;
+static int nvramFrames;
+
+static uint32_t sram_hash(void)
+{
+    const uint32_t *w = reinterpret_cast<const uint32_t *>(SRAM);
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < SRAM_SIZE / 4; i++)
+        h = (h ^ w[i]) * 16777619u;
+    return h;
+}
+
+static bool nvram_on_sd(void)
+{
+    return sdMounted && romName && romName[0];
+}
+
+static void save_path(char *buf, size_t n, const char *ext)
+{
+    snprintf(buf, n, "%s/%s.%s", GAMESAVEDIR, romName, ext);
+}
+
+/* An SD access in the middle of a game: on SHARED_SPI_BUS targets the frame
+ * (or last scanline) may still be going out to the panel on the same bus.
+ * Let it finish and release the panel; the next frame re-sends the address
+ * window and takes CS again, and the SD driver restores the display clock
+ * after each access (FCLK_DISPLAY). */
+static void sd_claim_bus(void)
+{
+#if defined(SHARED_SPI_BUS) && !defined(DISPLAY_DVI)
+    dma_channel_wait_for_finish_blocking(display_dma_channel);
+    while (spi_is_busy(DISPLAY_SPI_PORT)) tight_loop_contents();
+    gpio_put(DISPLAY_PIN_CS, 1);
+#endif
+}
+
+static bool sram_to_sd(void)
+{
+    char tmp[112], sav[112];
+    save_path(tmp, sizeof(tmp), "tmp");
+    save_path(sav, sizeof(sav), "sav");
+    sd_claim_bus();
+    FIL f;
+    UINT bw = 0;
+    if (f_open(&f, tmp, FA_CREATE_ALWAYS | FA_WRITE) != FR_OK)
+    {
+        printf("save: cannot create %s\n", tmp);
+        return false;
+    }
+    FRESULT fw = f_write(&f, SRAM, SRAM_SIZE, &bw);
+    FRESULT fc = f_close(&f);
+    if (fw != FR_OK || fc != FR_OK || bw != SRAM_SIZE)
+    {
+        printf("save: writing %s failed (%d/%d)\n", tmp, fw, fc);
+        f_unlink(tmp);
+        return false;
+    }
+    /* FatFs will not rename onto an existing name */
+    f_unlink(sav);
+    if (f_rename(tmp, sav) != FR_OK)
+    {
+        printf("save: cannot rename %s\n", tmp);   /* the .tmp is loaded instead */
+        return false;
+    }
+    return true;
+}
+
+static bool sram_from_sd(void)
+{
+    static const char *const exts[2] = {"sav", "tmp"};
+    sd_claim_bus();
+    for (const char *ext : exts)
+    {
+        char path[112];
+        save_path(path, sizeof(path), ext);
+        FIL f;
+        if (f_open(&f, path, FA_READ) != FR_OK)
+            continue;
+        UINT br = 0;
+        bool ok = f_size(&f) == SRAM_SIZE &&
+                  f_read(&f, SRAM, SRAM_SIZE, &br) == FR_OK && br == SRAM_SIZE;
+        f_close(&f);
+        if (ok)
+        {
+            printf("save: loaded %s\n", path);
+            return true;
+        }
+        printf("save: %s rejected\n", path);
+    }
+    return false;
+}
+
+static void sram_to_flash(void)
+{
+    static_assert((SRAM_SIZE & (FLASH_SECTOR_SIZE - 1)) == 0);
+    if (auto addr = getCurrentNVRAMAddr())
+    {
+        auto ofs = flash_offset_of(addr);
+        printf("save: flash %x\n", ofs);
+        Frens::flash_lockout_start();
+        uint32_t ints = save_and_disable_interrupts();
+        flash_range_erase(ofs, SRAM_SIZE);
+        flash_range_program(ofs, SRAM, SRAM_SIZE);
+        restore_interrupts(ints);
+        Frens::flash_lockout_end();
+    }
+}
+
+/* Writes SRAM if it differs from what is stored. On quit and ROM switch. */
 void saveNVRAM()
 {
-    if (!SRAMwritten)
-    {
-        printf("SRAM not updated.\n");
+    if (!nvramActive)
         return;
-    }
-
-    printf("save SRAM\n");
-    // exclProc_.setProcAndWait([]
-    //                          {
-        static_assert((SRAM_SIZE & (FLASH_SECTOR_SIZE - 1)) == 0);
-        if (auto addr = getCurrentNVRAMAddr())
-        {
-            auto ofs = flash_offset_of(addr);
-            printf("write flash %x\n", ofs);
-            {
-                Frens::flash_lockout_start();
-                uint32_t ints = save_and_disable_interrupts();
-                flash_range_erase(ofs, SRAM_SIZE);
-                flash_range_program(ofs, SRAM, SRAM_SIZE);
-                restore_interrupts(ints);
-                Frens::flash_lockout_end();
-            }
-         } //});
-    printf("done\n");
-
+    const uint32_t h = sram_hash();
+    if (h == nvramStoredHash)
+        return;
+    bool ok = true;
+    if (nvram_on_sd())
+        ok = sram_to_sd();
+    else
+        sram_to_flash();
+    if (ok)
+        nvramStoredHash = h;
+    nvramLastHash = h;
     SRAMwritten = false;
 }
 
+/* Once a frame, from InfoNES_LoadFrame(): the periodic save. */
+static void nvram_tick(void)
+{
+    if (!nvramActive || ++nvramFrames < 60)
+        return;
+    nvramFrames = 0;
+    const uint32_t h = sram_hash();
+    if (h != nvramStoredHash && h == nvramLastHash)
+        saveNVRAM();
+    nvramLastHash = h;
+}
+
+/* At game start, after parseROM() and before InfoNES_Reset() (which does not
+ * clear SRAM). */
 void loadNVRAM()
 {
-    if (auto addr = getCurrentNVRAMAddr())
+    const uint8_t *rom = romSelector_.getCurrentROM();
+    nvramActive = rom && hasNVRAM(rom);
+    nvramFrames = 0;
+    SRAMwritten = false;
+    if (!nvramActive)
+        return;
+    if (nvram_on_sd())
     {
-        printf("load SRAM %x\n", addr);
+        if (!sram_from_sd())
+            printf("save: none for %s\n", romName);
+    }
+    else if (auto addr = getCurrentNVRAMAddr())
+    {
+        printf("save: flash %lx\n", (unsigned long)addr);
         memcpy(SRAM, reinterpret_cast<void *>(addr), SRAM_SIZE);
     }
-    SRAMwritten = false;
+    nvramStoredHash = nvramLastHash = sram_hash();
 }
 
 extern int APU_Mute;
@@ -766,6 +914,10 @@ void InfoNES_PadState(DWORD *pdwPad1, DWORD *pdwPad2, DWORD *pdwSystem)
     if (!gpio_get(BTN_X))     v |= _SELECT;
     if (!gpio_get(BTN_Y))     v |= _START;
     // Joystick center (JOY_CTR) resets the emulator when held with Start
+#endif
+#ifndef CONTROLLER_PIZERO   /* pizero_pads_read() includes them */
+    console_keys_poll();
+    v |= console_keys_bits();
 #endif
 
     int rv = v;
@@ -1420,6 +1572,7 @@ int __not_in_flash_func(InfoNES_LoadFrame)()
     speed_control();
     present_frame();
 #endif
+    nvram_tick();
 
 /*
  *
@@ -1822,7 +1975,10 @@ int InfoNES_Menu()
     {
         quitToMenu = false;
         if (!isFatalError)
+        {
+            nvramActive = false;   /* saved already; the menu borrows no SRAM, but stop the tick */
             return -1;
+        }
     }
     /* A ROM that cannot be loaded must not be run: InfoNES_Cycle() would
      * execute whatever the ROM pointers happen to hold. */
@@ -2364,6 +2520,7 @@ int main()
 #if SDCARD_PIN_SPI0_CS >= 0
     sdOk = initSDCard();
 #endif
+    sdMounted = sdOk;
 #ifdef FLASHFS_ENABLED
     if (!sdOk) {
         flashFsActive = initFlashFS();

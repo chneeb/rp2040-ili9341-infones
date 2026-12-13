@@ -1,3 +1,4 @@
+#include "console_keys.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -159,6 +160,10 @@ void RomSelect_PadState(DWORD *pdwPad1, bool ignorepushed = false)
     if (gpio_get(RT)==0)     v |= _RIGHT;
     if (gpio_get(UP)==0)     v |= _UP;
     if (gpio_get(DN)==0)     v |= _DOWN;
+#endif
+#ifndef CONTROLLER_PIZERO   /* pizero_pads_read() includes them */
+    console_keys_poll();
+    v |= console_keys_bits();
 #endif
 
     *pdwPad1 = 0;
@@ -526,10 +531,9 @@ void menu(uintptr_t NES_FILE_ADDR, char *errorMessage, bool isFatal)
         auto index = selectedRow - STARTROW + firstVisibleRowINDEX;
         auto entries = romlister.GetEntries();
         selectedRomOrFolder = (romlister.Count() > 0) ? entries[index].Path : nullptr;
-#ifdef CONTROLLER_PIZERO
         {
             /* The selection on the console too, for driving the menu from
-             * it (console keys, pizero_pads.c) without a monitor. */
+             * it (console_keys.c) without a screen. */
             static const char *lastPrinted = nullptr;
             if (selectedRomOrFolder != lastPrinted) {
                 lastPrinted = selectedRomOrFolder;
@@ -537,7 +541,6 @@ void menu(uintptr_t NES_FILE_ADDR, char *errorMessage, bool isFatal)
                        selectedRomOrFolder ? selectedRomOrFolder : "-", index + 1, romlister.Count());
             }
         }
-#endif
         errorInSavingRom = false;
         DrawScreen(selectedRow);
         RomSelect_PadState(&PAD1_Latch);

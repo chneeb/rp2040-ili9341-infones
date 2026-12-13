@@ -248,7 +248,46 @@ which runs 20% fast with nothing on screen to explain why.
    game and this step was dead code. Without an SD card (`isFatalError`) there
    is no menu, and the chord still restarts the game; SELECT+LEFT/RIGHT (TAR
    archive) restart into the new ROM the same way. Verified on RP2040_PIZERO
-   only, including PAL 50 Hz HDMI back to 60 for the menu.
+   (including PAL 50 Hz HDMI back to 60 for the menu) and on PICO_RESTOUCH
+   (the frame-buffer LCD path), 2026-12-13.
+
+### Battery saves (cart SRAM)
+
+Carts whose iNES header declares a battery keep their 8 KB at `$6000-$7fff`.
+**Builds on all targets; not yet seen writing a `.sav` on hardware** (on the
+ResTouch, Zelda II loaded with `save: none` and quit cleanly, but no blind
+attempt at registering a name changed its SRAM).
+
+| | where |
+|---|---|
+| SD card mounted | `/SAVES/<rom>.sav` on the card (`<rom>`: the menu's name, without `.nes`) |
+| no SD card (flash ROM, TAR archive) | a flash slot per battery ROM of the archive, below `NES_FILE_ADDR` |
+
+**Until 2026-12-13 the SD flow used the flash slots too, and that was
+broken**: in the SD flow every game is "the single ROM", so every battery game
+got slot 0 and they all shared one save (one game loading another's), and an
+app uf2loader installed over that flash erased it. The `/SAVES` directory had
+been created at boot all along and never used. Old saves in flash slot 0 are
+not migrated (whose they are is unknowable); they are left in place.
+
+**Saved when it changes, not only on quit** (`nvram_tick()` from
+`InfoNES_LoadFrame()`): once a second SRAM is hashed (FNV-1a, ~0.1 ms), and
+written when it differs from what is stored *and* has not changed since the
+previous check. A save the game makes lands 1-2 s later; a game that uses its
+battery RAM as scratch space and changes it constantly is not rewritten every
+second (each write is a hitch), only on quit. Hash, not a shadow copy: 8 KB
+the RP2040 does not have. SELECT+START and SELECT+LEFT/RIGHT still save
+first.
+
+On the card it is the Circle port's scheme: write `<rom>.tmp`, unlink the
+`.sav`, rename (FatFs will not rename onto an existing name); loading falls
+back to the `.tmp`, and a file that is not exactly 8 KB is rejected.
+
+**An SD access mid-game on a `SHARED_SPI_BUS` target** (`sd_claim_bus()`)
+waits for the frame DMA and raises LCD CS first; the next frame re-sends the
+address window, and the SD driver puts the display clock back after every
+access (`FCLK_DISPLAY`). `display_deselect_for_sd()` in `menu.cpp` is not
+enough in a game: it waits for the SPI shifter, not for a DMA still feeding it.
 
 ### Running under uf2loader
 
@@ -709,11 +748,13 @@ next vblank. The PIO pads work the same way, as in galagino.
 `multicore_reset_core1()` before the ROM copy is compiled out under
 `DISPLAY_DVI`: on this target it would have killed the picture for good.
 
-**Console keys** (`pizero_pads.c`), for driving it with no pad and no monitor:
-`w a s d` d-pad, `k`/space A, `j` B, `q` Select, Enter Start, each held
-150 ms; several keys in one write are held together (`q` + Enter is
-Select+Start). The menu prints `menu: <dir>/<entry> (i of n)` on every move,
-and a stats line comes every 5 s:
+**Console keys** (`console_keys.c`, every target with a console, not just
+this one), for driving it with no pad and no screen: `w a s d` d-pad,
+`k`/space A, `j` B, `q` Select, Enter Start, each held 150 ms; several keys
+in one write are held together (`q` + Enter is Select+Start). They are ORed
+into whatever the target's controller reads, in the game and the menu. The
+menu prints `menu: <dir>/<entry> (i of n)` on every move. On this target a
+stats line comes every 5 s:
 
 ```
 nes 60.00 fps (dropped 0), hdmi 60.00 fps | late rows 0, black 0 | idle 22% |
@@ -747,7 +788,8 @@ Three things that each killed the picture, worth knowing before touching this:
   every one cost a frame and 224 late rows. Only USB CDC is enabled now.
 
 Known gaps:
-- **USB gamepads: built, not yet tried with a pad.** `pizero/usb_host/usb_pad.c`
+- **USB gamepads: working on hardware** (2026-12-13, user-tested in menu and
+  games). `pizero/usb_host/usb_pad.c`
   is galagino's `usb_input.c` with the NES A/B split: a pad's A and X are NES
   A, B and Y are NES B (as the SNES pads on PIO1); generic HID pads by button
   number, even A and odd B (right face button A, bottom B on both the

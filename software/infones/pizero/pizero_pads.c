@@ -27,6 +27,7 @@
 #include "hardware/i2c.h"
 
 #include "nes_pad.pio.h"
+#include "console_keys.h"
 
 #ifdef PIZERO_USB_GAMEPAD
 #include "usb_pad.h"
@@ -223,38 +224,6 @@ static void mini_mid(void) {
   mini_state = MINI_READING;
 }
 
-/* ------------------------------ console keys ------------------------------ */
-
-// Keys from the stdio console, for testing without a pad (or without being
-// at the monitor): w a s d, k = A, j = B, Enter = Start, q = Select. A
-// terminal sends no key-up, so each press holds its button for 150 ms.
-static uint32_t key_until[8];
-
-static void console_poll(void) {
-  int c;
-  while((c = getchar_timeout_us(0)) >= 0) {
-    int bit = -1;
-    switch(c) {
-      case 'k': case ' ': bit = 0; break;     // A
-      case 'j':           bit = 1; break;     // B
-      case 'q':           bit = 2; break;     // Select
-      case '\r': case '\n': bit = 3; break;   // Start
-      case 'w':           bit = 4; break;
-      case 's':           bit = 5; break;
-      case 'a':           bit = 6; break;
-      case 'd':           bit = 7; break;
-    }
-    if(bit >= 0) key_until[bit] = time_us_32() + 150000u;
-  }
-}
-
-static uint32_t console_bits(void) {
-  uint32_t b = 0, now = time_us_32();
-  for(int i=0;i<8;i++)
-    if((int32_t)(key_until[i] - now) > 0) b |= 1u << i;
-  return b;
-}
-
 /* ---------------------------------- API ----------------------------------- */
 
 void pizero_pads_init(void) {
@@ -272,7 +241,7 @@ void pizero_pads_poll(void) {
 #ifdef PIZERO_USB_GAMEPAD
   usb_pad_task();       // the USB port is a host: no console keys
 #else
-  console_poll();
+  console_keys_poll();
 #endif
 }
 
@@ -286,7 +255,7 @@ uint32_t pizero_pads_read(int player) {
 #ifdef PIZERO_USB_GAMEPAD
   if(player == 0) return nes_pad_bits(0) | mini_bits | usb_pad_buttons();
 #else
-  if(player == 0) return nes_pad_bits(0) | mini_bits | console_bits();
+  if(player == 0) return nes_pad_bits(0) | mini_bits | console_keys_bits();
 #endif
   return nes_pad_bits(1);
 }

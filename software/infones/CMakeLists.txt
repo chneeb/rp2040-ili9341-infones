@@ -41,7 +41,7 @@ if (HARDWARE_TARGET STREQUAL "GAMEPI20")
 endif()
 add_subdirectory(drivers/sdcard)
 
-add_executable(infoNES InfoNES.cpp K6502.cpp InfoNES_Mapper.cpp InfoNES_pAPU.cpp tar.cpp audio.c i2s_output.c menu.cpp RomLister.cpp FrensHelpers.cpp main.cpp )
+add_executable(infoNES InfoNES.cpp K6502.cpp InfoNES_Mapper.cpp InfoNES_pAPU.cpp tar.cpp audio.c i2s_output.c menu.cpp RomLister.cpp FrensHelpers.cpp main.cpp console_keys.c )
 
 pico_set_program_name(infoNES "infoNES")
 pico_set_program_version(infoNES "0.1")
