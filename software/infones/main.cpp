@@ -268,6 +268,13 @@ static WORD scanline_buf_internal_2[SCANLINE_BUF_WORDS];
 
 static int display_dma_channel;
 
+#ifdef I2S_DEBUG
+/* Where core0's time goes, reset once a second by the I2S_DEBUG report. */
+static volatile uint32_t dbg_rowwait_us, dbg_throttle_us, dbg_speed_us, dbg_drops;
+static uint32_t dbg_xfer_start, dbg_xfer_sum, dbg_xfer_n, dbg_xfer_max, dbg_xfer_min = ~0u;
+static uint32_t dbg_xfer_long, dbg_xfer_mid;
+#endif
+
 #if DISPLAY_FRAME_BUFFER
 /* Row `line` of the frame buffer, for InfoNES to render straight into. */
 static inline WORD *frame_row(int line)
@@ -292,11 +299,17 @@ static inline WORD *frame_row(int line)
 static inline void __not_in_flash_func(wait_for_row_sent)(const WORD *row)
 {
     const uint8_t *row_end = (const uint8_t *)(row + DISPLAY_WIDTH);
+#ifdef I2S_DEBUG
+    uint32_t t0 = time_us_32();
+#endif
     while (dma_channel_is_busy(display_dma_channel)
            && (const uint8_t *)dma_hw->ch[display_dma_channel].read_addr < row_end)
     {
         tight_loop_contents();
     }
+#ifdef I2S_DEBUG
+    dbg_rowwait_us += time_us_32() - t0;
+#endif
 }
 #endif /* DISPLAY_FRAME_BUFFER */
 // BYTE framebuffer[256*240];
@@ -371,14 +384,26 @@ struct AudioRingBuffer {
         return AUDIO_RING_BUFFER_SIZE - (t - h);
     }
 
-    void write(const audio_sample_t* data, int len) {
+    // Returns the number of samples written. Truncates to the free space
+    // instead of letting head run over tail: that would make readable_size()
+    // jump from "nearly full" to "nearly empty" and play what was still
+    // queued out of order. Recomputed under the lock rather than through
+    // writable_size(), which samples head/tail without holding it.
+    int write(const audio_sample_t* data, int len) {
         check_initialized();
         uint32_t saved_irq = spin_lock_blocking(lock);
+        int h = head;
+        int t = tail;
+        int occupied = (h >= t) ? (h - t) : (AUDIO_RING_BUFFER_SIZE - (t - h));
+        int space = AUDIO_RING_BUFFER_SIZE - 1 - occupied;
+        if (len > space) len = space;
         for(int i=0; i<len; ++i) {
-             buffer[head] = data[i];
-             head = (head + 1) % AUDIO_RING_BUFFER_SIZE;
+             buffer[h] = data[i];
+             h = (h + 1) % AUDIO_RING_BUFFER_SIZE;
         }
+        head = h;
         spin_unlock(lock, saved_irq);
+        return len;
     }
 
     void reset() {
@@ -979,7 +1004,11 @@ void InfoNES_PadState(DWORD *pdwPad1, DWORD *pdwPad2, DWORD *pdwSystem)
             }
         }
 
-        prevButtons[i] = *pdwPad1;
+        // The raw read, not what went to the pad: *pdwPad1 has the rapid
+        // fire mask applied, so every 8th frame it dropped the held button
+        // and the next frame saw a fresh press. Holding Select+A then
+        // toggled rapid fire on and off several times a second.
+        prevButtons[i] = v;
     }
     *pdwSystem = reset ? PAD_SYS_QUIT : 0;
 }
@@ -1060,6 +1089,10 @@ int __not_in_flash_func(InfoNES_GetSoundBufferSize)()
 
 #define TARGET_LATENCY_SAMPLES 1500 // Approx 2 frames of audio at 22050Hz
 
+// Upper bound on how long the throttle may hold core0. Normal throttling
+// waits well under a frame; only a core1 that stopped consuming reaches it.
+#define AUDIO_THROTTLE_TIMEOUT_US 50000
+
 /* Scratch the mix is built in before going to the ring. */
 #ifndef HDMI_AUDIO
 static audio_sample_t audio_scratch[AUDIO_BUF_SIZE];
@@ -1109,9 +1142,23 @@ void __not_in_flash_func(InfoNES_SoundOutput)(int samples, BYTE *wave1, BYTE *wa
         // Latency Control / Synchronization
         // If the buffer is too full, wait for Core 1 to consume some samples.
         // This throttles Core 0 to match the audio playback speed.
-        while (audioRing.readable_size() > TARGET_LATENCY_SAMPLES)
+        //
+        // Bounded: if core1 stops draining the ring (a stalled audio DMA
+        // chain), an unbounded wait here would freeze picture, sound and
+        // input with nothing to recover them. After the timeout write()
+        // drops what does not fit, and the game goes on without sound. The
+        // normal path never reads the clock.
+        if (audioRing.readable_size() > TARGET_LATENCY_SAMPLES)
         {
-            sleep_us(100); 
+            uint32_t start = time_us_32();
+            do
+            {
+                sleep_us(100);
+            } while (audioRing.readable_size() > TARGET_LATENCY_SAMPLES &&
+                     time_us_32() - start < AUDIO_THROTTLE_TIMEOUT_US);
+#ifdef I2S_DEBUG
+            dbg_throttle_us += time_us_32() - start;
+#endif
         }
 
         int n = remaining;
@@ -1173,8 +1220,11 @@ void __not_in_flash_func(InfoNES_SoundOutput)(int samples, BYTE *wave1, BYTE *wa
         // Write to RingBuffer, wait if full or just spin? 
         // For now, valid write only what fits or overwrite?
         // simple write
+        // Writes what fits and drops the rest (only after a throttle timeout).
         audioRing.write(audio_scratch, n);
-        
+
+        // Advance by n whatever was accepted: the wave pointers have moved
+        // on, and counting dropped samples as outstanding would spin forever.
         remaining -= n;
     }
 
@@ -1193,6 +1243,7 @@ extern WORD PC;
  */
 static void display_write_command(const uint8_t command)
 {
+
     /* Set DC low to denote incoming command. */
     gpio_put(DISPLAY_PIN_DC, 0);
 
@@ -1360,6 +1411,9 @@ static void __not_in_flash_func(present_frame)(void)
 #else
     if (dma_channel_is_busy(display_dma_channel))
     {
+#ifdef I2S_DEBUG
+        dbg_drops++;
+#endif
         return;             /* previous frame still on the wire — drop this one */
     }
 
@@ -1372,6 +1426,9 @@ static void __not_in_flash_func(present_frame)(void)
 
     dma_channel_set_trans_count(display_dma_channel, sizeof(frame_buf), false);
     dma_channel_set_read_addr(display_dma_channel, frame_buf, true);
+#ifdef I2S_DEBUG
+    dbg_xfer_start = time_us_32();
+#endif
 #endif
 }
 
@@ -1394,6 +1451,9 @@ static void __not_in_flash_func(speed_control)(void)
   if ((int64_t)(cur_time - deadline) <= 0)
   {
       while ((int64_t)(time_us_64() - deadline) < 0) tight_loop_contents();
+#ifdef I2S_DEBUG
+      dbg_speed_us += (uint32_t)(time_us_64() - cur_time);
+#endif
   }
   else
   {
@@ -1699,14 +1759,34 @@ int __not_in_flash_func(InfoNES_LoadFrame)()
         uint64_t now = time_us_64();
         if (now >= next_report) {
             if (next_report != 0) {
+                /* Every 5 s, as per-second figures: the printing itself
+                 * blocks core0 for ~40 ms, so once a second it cost the
+                 * emulator two or three frames of the rate it reports. */
                 uint32_t bufs, shortfall;
                 i2s_output_get_stats(&bufs, &shortfall);
-                printf("i2s: %lu buf/s (%lu samples/s), %lu short, emu %lu fps\n",
-                       (unsigned long)bufs, (unsigned long)bufs * 256,
-                       (unsigned long)shortfall,
-                       (unsigned long)(FrameCounter - last_frames));
+                uint32_t frames = FrameCounter - last_frames;
+                printf("i2s: %lu samples/s, %lu short/s, emu %lu.%lu fps\n",
+                       (unsigned long)(bufs * 256 / 5), (unsigned long)(shortfall / 5),
+                       (unsigned long)(frames / 5), (unsigned long)(frames * 2 % 10));
+#ifndef DISPLAY_DVI
+                printf("  core0 waits per s: display rows %lu us, dac %lu us, rate cap %lu us; "
+                       "frames dropped %lu; spi %lu Hz\n",
+                       (unsigned long)(dbg_rowwait_us / 5), (unsigned long)(dbg_throttle_us / 5),
+                       (unsigned long)(dbg_speed_us / 5), (unsigned long)dbg_drops,
+                       (unsigned long)spi_get_baudrate(DISPLAY_SPI_PORT));
+                printf("  transfers over 30 ms: %lu, 16.2-30 ms: %lu\n",
+                       (unsigned long)dbg_xfer_long, (unsigned long)dbg_xfer_mid);
+                dbg_xfer_long = dbg_xfer_mid = 0;
+                printf("  transfer min %lu avg %lu max %lu us over %lu frames\n",
+                       (unsigned long)dbg_xfer_min,
+                       (unsigned long)(dbg_xfer_n ? dbg_xfer_sum / dbg_xfer_n : 0),
+                       (unsigned long)dbg_xfer_max, (unsigned long)dbg_xfer_n);
+                dbg_xfer_sum = dbg_xfer_n = dbg_xfer_max = 0;
+                dbg_xfer_min = ~0u;
+                dbg_rowwait_us = dbg_throttle_us = dbg_speed_us = dbg_drops = 0;
+#endif
             }
-            next_report = now + 1000000;
+            next_report = now + 5000000;
             last_frames = FrameCounter;
         }
     }
@@ -1791,6 +1871,17 @@ void __not_in_flash_func(InfoNES_PreDrawLine)(int line)
     /* Before InfoNES renders into this row, make sure the frame still going
      * out has already been read from it. */
     wait_for_row_sent(frame_row(line));
+#ifdef I2S_DEBUG
+    if (line == NES_LAST_SCANLINE && dbg_xfer_start) {
+        /* Debug only: how long the whole transfer really takes. */
+        while (dma_channel_is_busy(display_dma_channel)) tight_loop_contents();
+        while (spi_is_busy(DISPLAY_SPI_PORT)) tight_loop_contents();
+        uint32_t d = time_us_32() - dbg_xfer_start;
+        dbg_xfer_sum += d; dbg_xfer_n++; if (d > dbg_xfer_max) dbg_xfer_max = d; if (d < dbg_xfer_min) dbg_xfer_min = d;
+        if (d > 30000) dbg_xfer_long++; else if (d > 16200) dbg_xfer_mid++;
+        dbg_xfer_start = 0;
+    }
+#endif
 #endif
 
 #if 0
@@ -2066,14 +2157,51 @@ static void nunchuck_init() {
     nunchuck_ready = true;
 }
 
+// The init again, for the retries in nunchuck_read(): one write per call,
+// and it is called once a frame, so the 10 ms the controller wants between
+// writes is a frame apart and nothing sleeps. The blocking nunchuck_init()
+// took ~45 ms (its sleep_ms() between refused tries), and with no controller
+// answering it ran twice a second: five frames a second lost, measured on
+// the ResTouch. Returns 0 while under way, 1 when accepted, -1 when refused.
+static int nunchuck_init_step(void) {
+    static const uint8_t seq[3][2] = {{0xF0, 0x55}, {0xFB, 0x00}, {0xFE, 0x03}};
+    static int step = 0, tries = 0;
+    if (step == 0 && tries == 0) {
+        nunchuck_bus_recover();
+        i2c_init(NUNCHUCK_I2C_BUS, 100 * 1000);
+        gpio_set_function(NUNCHUCK_SDA, GPIO_FUNC_I2C);
+        gpio_set_function(NUNCHUCK_SCL, GPIO_FUNC_I2C);
+        gpio_pull_up(NUNCHUCK_SDA);
+        gpio_pull_up(NUNCHUCK_SCL);
+    }
+    if (i2c_write_timeout_us(NUNCHUCK_I2C_BUS, NUNCHUCK_ADDR, seq[step], 2, false, NUNCHUCK_TIMEOUT_US) == 2) {
+        tries = 0;
+        if (++step < 3) return 0;
+        step = 0;
+        return 1;
+    }
+    if (++tries < NUNCHUCK_WRITE_TRIES) return 0;
+    step = tries = 0;
+    return -1;
+}
+
 static bool nunchuck_read(uint8_t data[8]) {
     if (!nunchuck_ready) {
         static uint32_t retry_at = 0;
-        uint32_t now = to_ms_since_boot(get_absolute_time());
-        if ((int32_t)(now - retry_at) < 0)
+        static bool initing = false;
+        if (!initing) {
+            uint32_t now = to_ms_since_boot(get_absolute_time());
+            if ((int32_t)(now - retry_at) < 0)
+                return false;
+            initing = true;
+        }
+        int r = nunchuck_init_step();
+        if (r == 0)
             return false;
-        retry_at = now + NUNCHUCK_RETRY_MS;
-        nunchuck_init();
+        initing = false;
+        retry_at = to_ms_since_boot(get_absolute_time()) + NUNCHUCK_RETRY_MS;
+        if (r > 0)
+            nunchuck_ready = true;
         // Even if the init was refused, try a read: the controller keeps its
         // setup across a reset of the Pico (the menu reads it the same way)
     }
@@ -2157,6 +2285,16 @@ static void display_spi_master_init()
     spi_init(DISPLAY_SPI_PORT, DISPLAY_SPI_CLOCK_SPEED_HZ);
 
     uint32_t baud = spi_set_baudrate(DISPLAY_SPI_PORT, DISPLAY_SPI_CLOCK_SPEED_HZ);
+#ifdef DISPLAY_SPI_MODE3
+    /* Mode 3, not the SDK's default mode 0. In mode 0 (SPH=0) the PL022
+     * pulses its frame signal between every byte and the clock pauses for
+     * it: measured on the ResTouch, a 320x232 frame took 18.8 ms at 75 MHz
+     * against a 16.6 ms budget, which held the game at 53 fps. In mode 3
+     * the bytes go out back to back: 15.84 ms, exactly 75 MHz's worth. The
+     * SD driver switches the shared bus to mode 0 for each access and back
+     * to mode 3 afterwards (sdcard.c). */
+    spi_set_format(DISPLAY_SPI_PORT, 8, SPI_CPOL_1, SPI_CPHA_1, SPI_MSB_FIRST);
+#endif
     uint32_t peri = clock_get_hz(clk_peri);
     uint32_t sys = clock_get_hz(clk_sys);
 
@@ -2251,7 +2389,12 @@ void display_clear()
 #ifdef DISPLAY_DVI
 #define RESTORE_DISPLAY_BAUDRATE() ((void)0)
 #else
+#ifdef DISPLAY_SPI_MODE3
+#define RESTORE_DISPLAY_BAUDRATE() (spi_set_baudrate(DISPLAY_SPI_PORT, DISPLAY_SPI_CLOCK_SPEED_HZ), \
+    spi_set_format(DISPLAY_SPI_PORT, 8, SPI_CPOL_1, SPI_CPHA_1, SPI_MSB_FIRST))
+#else
 #define RESTORE_DISPLAY_BAUDRATE() spi_set_baudrate(DISPLAY_SPI_PORT, DISPLAY_SPI_CLOCK_SPEED_HZ)
+#endif
 #endif
 
 bool initSDCard()

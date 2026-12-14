@@ -92,6 +92,15 @@ the middle of a transfer can leave either device holding SDA low, so
 (`nunchuck_bus_recover()`), and all controller transfers (also in `menu.cpp`) use
 the `_timeout_us` variants with 10 ms.
 
+**The in-game init retry must not block.** While the controller is not
+answering (none plugged in, or refusing the init, which it does during a game)
+`nunchuck_read()` repeats the init every 500 ms. That used to be the blocking
+`nunchuck_init()`, whose `sleep_ms(10)` between refused writes held core 0 for
+~45 ms twice a second: five frames a second lost, and the audio short with
+them. `nunchuck_init_step()` now sends one write per frame instead, so the
+10 ms the controller needs between writes is simply the next frame. Checked on the ResTouch
+(2026-12-14): the pad plugged in, SMB played normally.
+
 ## Architecture
 
 ### Display Rendering
@@ -153,6 +162,19 @@ the `_timeout_us` variants with 10 ms.
   rate / 367.5*); the cap is what paces the menu and `DISABLE_AUDIO` targets.
   A deadline that remembers lateness froze the picture twice, because a dropped
   frame does not finish early — the throttle paces it just the same.
+- **The SPI must run in mode 3 for any of this to hold** (`DISPLAY_SPI_MODE3`,
+  PICO_RESTOUCH only so far). In the SDK's default mode 0 the PL022 pulses its
+  frame signal after every byte and the clock pauses for it: measured, a frame
+  took **18.8 ms instead of 15.84**, and the game ran at 53 fps. In mode 3 the
+  bytes go back to back and the transfer is exactly 75 MHz's worth. The SD
+  card gets mode 0 back for each access (`FCLK_SLOW`/`FCLK_FAST` in
+  `sdcard.c`) and `FCLK_DISPLAY` returns the bus to mode 3. Sending 16-bit SPI
+  words as well was tried and gained nothing. GAMEPI20 and WAVESHARE_LCD13
+  probably want the same switch; neither was tried on hardware.
+- **Measured on the ResTouch (2026-12-13), `I2S_DEBUG` build:** NTSC 60.2 fps,
+  PAL 50.2, no audio shortfall, every transfer 15,838 us. Before that fix and
+  the NES Mini one below it was 49-50 NTSC and 46 PAL, with the DAC short
+  ~4,200 samples a second, although this file already claimed 60.
 - **RAM**: 338 KB of the RP2350's 520 KB, 182 KB left for stack and heap.
 - **`DISPLAY_FRAME_BUFFER` is 0 on the RP2040**, which cannot afford any of
   this: 264 KB of SRAM against 145 KB of frame plus the ~184 KB the emulator
@@ -640,9 +662,13 @@ the plain normalised average, which cannot clip) to what is left, centred on
 128. Raise it if a particular setup is too quiet. `i2s_fill()` then expands the byte to signed
 16-bit in both I2S channels.
 
-`I2S_DEBUG` (a CMake option: `cmake .. -DI2S_DEBUG=1`) prints once a second
-from core1 — `buf/s` and samples/s actually consumed, samples padded, and the
-emulator's fps. That is what separates a consumer running at the wrong rate
+`I2S_DEBUG` (a CMake option: `cmake .. -DI2S_DEBUG=1`) prints **every 5 s**
+(printing over USB holds core 0 for ~40 ms, so once a second skewed the
+figures it reported) — samples/s actually consumed, samples padded, the
+emulator's fps, where core 0 spent its waiting (display rows, DAC throttle,
+rate cap), and the frame transfer's min/avg/max with a count of slow ones.
+**To measure it, wait for the transfer at the last row, as the debug build
+does**; it is how both the mode 0 cost and the controller stall were found. That is what separates a consumer running at the wrong rate
 from a producer that cannot keep up; it is how the 45 fps above was found.
 **Do not spin on `i2s_output_pump()`** — a buffer lasts ~11.6 ms, and a tight
 loop hammers the DMA registers over the bus at the expense of core0 and the

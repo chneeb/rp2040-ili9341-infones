@@ -106,10 +106,19 @@ static void shared_bus_flush_rx(void)
 #endif
 }
 
+/* The display may run the shared bus in mode 3 (DISPLAY_SPI_MODE3, see
+ * display_init() in main.cpp); the card gets mode 0 back for every access. */
+#if defined(SHARED_SPI_BUS) && defined(DISPLAY_SPI_MODE3) && !defined(SDCARD_PIO)
+#define SD_SPI_FORMAT() spi_set_format(SDCARD_SPI_BUS, 8, SPI_CPOL_0, SPI_CPHA_0, SPI_MSB_FIRST)
+#else
+#define SD_SPI_FORMAT() ((void)0)
+#endif
+
 static void FCLK_SLOW(void)
 {
     shared_bus_flush_rx();
 #ifndef SDCARD_PIO
+    SD_SPI_FORMAT();
     spi_set_baudrate(SDCARD_SPI_BUS, CLK_SLOW);
 #endif
 }
@@ -118,6 +127,7 @@ static void FCLK_FAST(void)
 {
     shared_bus_flush_rx();
 #ifndef SDCARD_PIO
+    SD_SPI_FORMAT();
     spi_set_baudrate(SDCARD_SPI_BUS, CLK_FAST);
 #endif
 }
@@ -128,6 +138,9 @@ static void FCLK_DISPLAY(void)
 {
 #if defined(SHARED_SPI_BUS) && defined(DISPLAY_SPI_CLOCK_SPEED_HZ) && !defined(SDCARD_PIO)
     spi_set_baudrate(SDCARD_SPI_BUS, DISPLAY_SPI_CLOCK_SPEED_HZ);
+#ifdef DISPLAY_SPI_MODE3
+    spi_set_format(SDCARD_SPI_BUS, 8, SPI_CPOL_1, SPI_CPHA_1, SPI_MSB_FIRST);
+#endif
 #endif
 }
 

@@ -455,6 +455,18 @@ DWORD __not_in_flash_func(ApuDpcmCycles)[16] =
         428, 380, 340, 320, 286, 254, 226, 214,
         190, 160, 142, 128, 106, 85, 72, 54};
 
+/*-------------------------------------------------------------------*/
+/* Phase increment for a pulse channel at the given period            */
+/*-------------------------------------------------------------------*/
+/* The period is halved before dividing, so a period of 0 or 1 gives a
+   zero divisor. The RP2040 hardware divider does not fault on that --
+   it returns a garbage quotient -- so the case has to be caught here. */
+static inline DWORD ApuPulseSkip(DWORD freq)
+{
+  DWORD half = freq >> 1;
+  return half ? (ApuPulseMagic / half) : 0;
+}
+
 /*===================================================================*/
 /*                                                                   */
 /*      ApuRenderingWave1() : Rendering Rectangular Wave #1          */
@@ -488,14 +500,7 @@ int __not_in_flash_func(ApuWriteWave1)(int cycles, int event)
         ApuC1Freq = ((((WORD)ApuC1d & 0x07) << 8) + ApuC1c);
         ApuC1Atl = ApuAtl[(ApuC1d & 0xf8) >> 3];
 
-        if (ApuC1Freq)
-        {
-          ApuC1Skip = ApuPulseMagic / (ApuC1Freq / 2);
-        }
-        else
-        {
-          ApuC1Skip = 0;
-        }
+        ApuC1Skip = ApuPulseSkip(ApuC1Freq);
         break;
 
       case 3:
@@ -503,14 +508,7 @@ int __not_in_flash_func(ApuWriteWave1)(int cycles, int event)
         ApuC1Freq = ((((WORD)ApuC1d & 0x07) << 8) + ApuC1c);
         ApuC1Atl = ApuAtl[(ApuC1d & 0xf8) >> 3];
 
-        if (ApuC1Freq)
-        {
-          ApuC1Skip = ApuPulseMagic / (ApuC1Freq / 2);
-        }
-        else
-        {
-          ApuC1Skip = 0;
-        }
+        ApuC1Skip = ApuPulseSkip(ApuC1Freq);
 
         ApuC1EnvVol = 15;
         break;
@@ -553,7 +551,7 @@ void __not_in_flash_func(ApuRenderingWave1)(int n)
   }
   else
   {
-    memset(wave_buffers[0], 0, 2 * n);
+    memset(wave_buffers[0], 0, n);
   }
 }
 
@@ -590,14 +588,7 @@ int __not_in_flash_func(ApuWriteWave2)(int cycles, int event)
         ApuC2Freq = ((((WORD)ApuC2d & 0x07) << 8) + ApuC2c);
         ApuC2Atl = ApuAtl[(ApuC2d & 0xf8) >> 3];
 
-        if (ApuC2Freq)
-        {
-          ApuC2Skip = ApuPulseMagic / (ApuC2Freq / 2);
-        }
-        else
-        {
-          ApuC2Skip = 0;
-        }
+        ApuC2Skip = ApuPulseSkip(ApuC2Freq);
         break;
 
       case 3:
@@ -605,14 +596,7 @@ int __not_in_flash_func(ApuWriteWave2)(int cycles, int event)
         ApuC2Freq = ((((WORD)ApuC2d & 0x07) << 8) + ApuC2c);
         ApuC2Atl = ApuAtl[(ApuC2d & 0xf8) >> 3];
 
-        if (ApuC2Freq)
-        {
-          ApuC2Skip = ApuPulseMagic / (ApuC2Freq / 2);
-        }
-        else
-        {
-          ApuC2Skip = 0;
-        }
+        ApuC2Skip = ApuPulseSkip(ApuC2Freq);
         ApuC2EnvVol = 15;
         break;
       }
@@ -654,7 +638,7 @@ void __not_in_flash_func(ApuRenderingWave2)(int n)
   }
   else
   {
-    memset(wave_buffers[1], 0, 2 * n);
+    memset(wave_buffers[1], 0, n);
   }
 }
 
@@ -747,7 +731,7 @@ void __not_in_flash_func(ApuRenderingWave3)(int n)
   }
   else
   {
-    memset(wave_buffers[2], 0, 2 * n);
+    memset(wave_buffers[2], 0, n);
   }
 }
 
@@ -875,7 +859,7 @@ void __not_in_flash_func(ApuRenderingWave4)(int n)
   }
   else
   {
-    memset(wave_buffers[3], 0, n << 1);
+    memset(wave_buffers[3], 0, n);
   }
 }
 
@@ -1002,7 +986,7 @@ void __not_in_flash_func(ApuRenderingWave5)(int n)
   }
   else
   {
-    memset(wave_buffers[4], 0, n << 1);
+    memset(wave_buffers[4], 0, n);
   }
 }
 
@@ -1043,18 +1027,23 @@ void InfoNES_pAPUVsync()
     {
       ApuC1SweepPhase += ApuC1SweepDelay;
 
-      if (ApuC1SweepIncDec) /* ramp up */
-      {
-        /* Rectangular #1 */
-        ApuC1Freq += ~(ApuC1Freq >> ApuC1SweepShifts);
-      }
-      else
-      {
-        /* ramp down */
-        ApuC1Freq += (ApuC1Freq >> ApuC1SweepShifts);
-      }
+      /* Rectangular #1 negates with the ones' complement, so a ramp up
+         subtracts one more than the shifted value. Computed signed:
+         the target can go negative, and ApuC1Freq is a DWORD. */
+      int32_t delta = (int32_t)(ApuC1Freq >> ApuC1SweepShifts);
+      int32_t target = ApuC1SweepIncDec ? (int32_t)ApuC1Freq - delta - 1
+                                        : (int32_t)ApuC1Freq + delta;
 
-      ApuC1Skip = ApuPulseMagic / (ApuC1Freq / 2);
+      /* Hardware mutes the channel, and does NOT write the period back,
+         once the current period is below 8 or the target would exceed
+         11 bits. Without this a ramp up walks the period past zero, wraps
+         the DWORD, and defeats the "ApuC1Freq < 8" mute test -- the
+         channel stays audible with a frozen phase increment. */
+      if (ApuC1Freq < 8 || target > 0x7FF)
+        continue; /* divider keeps running, period stays put */
+
+      ApuC1Freq = (DWORD)target;
+      ApuC1Skip = ApuPulseSkip(ApuC1Freq);
     }
   }
 
@@ -1088,17 +1077,18 @@ void InfoNES_pAPUVsync()
     {
       ApuC2SweepPhase += ApuC2SweepDelay;
 
-      if (ApuC2SweepIncDec) /* ramp up */
-      {
-        /* Rectangular #2 */
-        ApuC2Freq -= (ApuC2Freq >> ApuC2SweepShifts);
-      }
-      else
-      {
-        /* ramp down */
-        ApuC2Freq += (ApuC2Freq >> ApuC2SweepShifts);
-      }
-      ApuC2Skip = ApuPulseMagic / (ApuC2Freq / 2);
+      /* Rectangular #2 negates with the twos' complement -- the one-off
+         difference from #1 is real hardware behaviour, not a typo. */
+      int32_t delta = (int32_t)(ApuC2Freq >> ApuC2SweepShifts);
+      int32_t target = ApuC2SweepIncDec ? (int32_t)ApuC2Freq - delta
+                                        : (int32_t)ApuC2Freq + delta;
+
+      /* Same muting rule as #1: no write-back out of range. */
+      if (ApuC2Freq < 8 || target > 0x7FF)
+        continue; /* divider keeps running, period stays put */
+
+      ApuC2Freq = (DWORD)target;
+      ApuC2Skip = ApuPulseSkip(ApuC2Freq);
     }
   }
 

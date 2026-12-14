@@ -378,6 +378,8 @@ endif()
 if(HARDWARE_TARGET STREQUAL "PICO_RESTOUCH")
     # SD card, LCD, and touch controller share spi1 — requires shared-bus workarounds
     add_compile_definitions(SHARED_SPI_BUS)
+    # Display SPI in mode 3: mode 0 idles the bus between bytes (see display_init)
+    add_compile_definitions(DISPLAY_SPI_MODE3)
     add_compile_definitions(OVERCLOCK_VREG)
 elseif(HARDWARE_TARGET STREQUAL "WAVESHARE_LCD13")
     add_compile_definitions(OVERCLOCK_VREG)
