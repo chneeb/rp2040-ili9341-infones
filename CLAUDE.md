@@ -950,4 +950,6 @@ ROM path here does not need.
   own spi0). The ResTouch frame-buffer path should fit as is: 320x232
   centred on the 320x320 panel is 15.84 ms, 60 fps without interlacing, with
   the frame DMA paced by the PIO's DREQ. Given up against shapones: its save
-  states and its PPU on a second core.
+  states and its PPU on a second core. **The full assessment, with the
+  pins, the part-by-part plan and what to check first, is in
+  [`PICOCALC_PORT.md`](PICOCALC_PORT.md).**
