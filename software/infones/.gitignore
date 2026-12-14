@@ -1,3 +1,3 @@
-# Objects from the Circle build, which compiles the shared sources in place.
+# Objects from in-place builds (the linux/ reference Makefile).
 *.o
 *.d

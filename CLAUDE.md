@@ -3,25 +3,19 @@
 ## Project Overview
 RP2350-based handheld NES emulator using InfoNES, driving an ST7789 (or ILI9341) LCD via overclocked SPI. Despite the repo name referencing RP2040/ILI9341, the actual hardware is an RP2350 with an ST7789 display.
 
-**There are two ports in this repository, and they target the same handheld.**
-The Waveshare GamePi20 is a case: a panel, a d-pad and six buttons around a
-Pi-Zero-shaped hole. Either mainboard can go in it, and there is a port for
-each.
-
-| | mainboard | build | platform layer |
-|---|---|---|---|
-| pico-sdk port | Waveshare RP2350-PiZero | CMake, `HARDWARE_TARGET=GAMEPI20` | `software/infones/main.cpp` |
-| Circle port | Raspberry Pi Zero (W) | Make, bare metal | `software/infones/circle/` |
-
-Everything below describes the pico-sdk port unless it says otherwise; the
-Circle one has [its own section](#the-circle--gamepi20-port). The pico-sdk port
-also covers four other boards that have nothing to do with the GamePi20 — see
-[Hardware Target Selection](#hardware-target-selection-cmakeliststxt).
-
-They share the emulator core and the 137 mappers untouched; only the platform
-layer differs. CMake never looks at `circle/` and the Circle Makefile reaches
-the shared sources by relative path, so the two builds coexist in one tree and
+Everything here is the pico-sdk port (CMake, platform layer
+`software/infones/main.cpp`); see
+[Hardware Target Selection](#hardware-target-selection-cmakeliststxt) for the
+boards. The emulator core and the 137 mappers are kept untouched so
 `git fetch upstream` still merges.
+
+**There used to be a second, Circle (bare-metal Raspberry Pi) port** in
+`software/infones/circle/`, for a Pi Zero in the GamePi20 case and a Pi 3B
+with an MHS35 panel. It was removed on 2026-12-14: `~/Source/circle-libretro`
+runs fceumm on the same boards with more besides. Its code and notes are in
+git history before that date; the pico port borrowed several of its schemes
+(frame dropping, the PAL audio rate, the `.tmp` save swap), which the notes
+below still mention.
 
 ## Key Files
 - `software/infones/main.cpp` — main application: display init, DMA rendering loop, InfoNES callbacks, controller input, SD card init, ROM loading
@@ -137,7 +131,7 @@ them. `nunchuck_init_step()` now sends one write per frame instead, so the
   that felt worse than a lower steady rate.
 - **The scheduling policy is now one line**: if the previous frame is still on
   the wire, drop this one. Nothing to tune — the transfer costs no CPU, so
-  there is nothing to trade against emulation. It is what the Circle port does.
+  there is nothing to trade against emulation. It is what the old Circle port did.
 - **One buffer, and the emulator is held off rows the transfer has not
   reached.** The next frame is rendered into the same memory the current one
   is being sent from. A row takes 68 µs to send and ~64 µs to emulate, so the
@@ -213,7 +207,7 @@ sixths as many samples a second. Left at 22050 that is a permanent underrun;
 opening the DAC at five sixths balances it *and* fixes the pitch in one
 stroke, since samples computed for 22050 played at 18350 come out a factor
 0.8322 lower against the 0.8321 a PAL game wants. Same reasoning as
-[the Circle port's](#region-ntsc-and-pal).
+the old Circle port's.
 
 Applied at game start (before `AUDIO_CORE_START()`, so core1 opens the DAC at
 the right rate) and reset to NTSC when the menu comes back.
@@ -226,8 +220,8 @@ place at any time, from either core, and even before `audio_init()` has run
 PAL game cannot race). GAMEPI20 has `DISABLE_AUDIO`, where it is a no-op on an
 uninitialised slice — that target's game speed is still corrected.
 
-**Detection believes only a NES 2.0 header**, for the reason given in the
-Circle section: iNES 1.0's PAL bit is clear on practically every dump, so
+**Detection believes only a NES 2.0 header**, because
+iNES 1.0's PAL bit is clear on practically every dump, so
 reading it would mislabel more often than it helps. An undetected PAL ROM runs
 exactly as it did before. Check a file with `xxd -l 16 game.nes` — byte 7 bits
 2–3 must be 2, then byte 12 bits 0–1 are the region. The region is logged at
@@ -301,7 +295,7 @@ second (each write is a hitch), only on quit. Hash, not a shadow copy: 8 KB
 the RP2040 does not have. SELECT+START and SELECT+LEFT/RIGHT still save
 first.
 
-On the card it is the Circle port's scheme: write `<rom>.tmp`, unlink the
+On the card it is the old Circle port's scheme: write `<rom>.tmp`, unlink the
 `.sav`, rename (FatFs will not rename onto an existing name); loading falls
 back to the `.tmp`, and a file that is not exactly 8 KB is rejected.
 
@@ -619,18 +613,18 @@ volume, DPCM the 7-bit level halved). Full scale is 32767, so `I2S_GAIN_PERCENT`
 it is within 4% of the linear ×11 weight it replaced.** The three mixes, in
 units of 32767:
 
-| | nonlinear | linear ×11 | Circle |
+| | nonlinear | linear ×11 | raw sum (old Circle port) |
 |---|---|---|---|
 | noise alone, vol 15 | 5887 | 4457 | 471 |
 | one pulse alone, vol 15 | 4876 | 6888 | 8011 |
 | what noise adds over a triangle | **4266** | **4457** | **471** |
 
 So on the real chip **noise is about as loud as a pulse**, and the saturation
-only trims it by a quarter when the triangle is also sounding. The Circle port
-is quiet there for an unintended reason: it sums the raw buffers
+only trims it by a quarter when the triangle is also sounding. The old Circle port
+was quiet there for an unintended reason: it sums the raw buffers
 (`w1+w2+w3+w4+w5`), and noise's native range is 0..15 against a pulse's
 0..255, so noise lands at 1/17 — about **9x quieter than the chip**. That, not
-the mixer maths, is the whole audible difference between the two ports.
+the mixer maths, was the whole audible difference between the two ports.
 
 **So the noise channel is turned down to `APU_MIX_NOISE_PERCENT` 10**, and
 the reason is not taste. The noise LFSR clocks far above the 22050 Hz InfoNES
@@ -638,7 +632,7 @@ renders at (`pAPU_QUALITY` 2), so it is sampled far below its own rate and
 aliases into broadband hiss: correct amplitude, wrong spectrum. At chip level
 that is heard as brushy percussion over everything — confirmed by ear, and it
 is why re-weighting the mix (×17, ×14, ×11, nonlinear) never helped. 10 is
-where Circle lands by accident, and where this port now starts.
+where the raw sum landed by accident, and where this port now starts.
 
 The cause rather than the symptom would be **raising `pAPU_QUALITY` to 3**
 (44100), which would let noise run at its proper level; it costs double the
@@ -676,7 +670,7 @@ display DMA. core1 polls every 500 µs.
 
 A shortfall in `i2s_fill()` **holds the last sample** rather than padding with
 the mid-point: a step to silence and back is a click at the buffer rate (~86 Hz),
-the loudest part of an underrun. Same trap the Circle port hit with Circle's
+the loudest part of an underrun. Same trap the old Circle port hit with Circle's
 null frame.
 
 ### RP2040_PIZERO: Waveshare RP2040-PiZero over HDMI
@@ -907,7 +901,7 @@ In the order they are worth doing:
    frame** at 300 MHz for 74,000 pixels (estimate from the disassembly, not
    measured on hardware). 256→320 is exactly 4:5, so an unrolled 4-load /
    5-store block needs no per-pixel arithmetic at all; shapones uses Bresenham
-   and **our own Circle port already uses a precomputed column table**.
+   and the old Circle port used a precomputed column table.
 
    That 2 ms is the currency **`pAPU_QUALITY 3`** (44100 Hz) needs — the real
    fix for the noise aliasing that forces `APU_MIX_NOISE_PERCENT` down to 10,
@@ -933,913 +927,27 @@ In the order they are worth doing:
 
 **Not portable from there:** save states (their core exposes
 `save_state`/`load_state`; InfoNES keeps the CPU registers file-scope in
-`K6502.cpp` and every mapper has private globals — the same wall the Circle
-port documents), and the PSRAM/PRG-bank-cache work, which the flash-resident
+`K6502.cpp` and every mapper has private globals — the same wall the old Circle
+port documented), and the PSRAM/PRG-bank-cache work, which the flash-resident
 ROM path here does not need.
 
-## The Circle / GamePi20 port
-
-In `software/infones/circle/`. The same InfoNES core, running bare metal on a
-Raspberry Pi Zero (W) in a Waveshare GamePi20, through
-[Circle](https://github.com/rsta2/circle) instead of the pico-sdk. No OS.
-
-**This is the same case as the pico-sdk `GAMEPI20` target, with a Pi Zero in it
-instead of a Waveshare RP2350-PiZero.** The two are unrelated codebases that
-happen to drive the same buttons and the same panel; nothing is shared between
-them but the emulator core. Note they configure *different display
-controllers* — ST7789 here, ILI9341 there — which is worth checking against
-the HAT revision in hand if either is ever brought up on the other's hardware.
-
-Working on hardware: picture, colour, buttons, sound, frame pacing, the ROM
-menu, cart battery saves and USB transfer mode. See
-[Not done yet](#not-done-yet) for what is left.
-
-**The same port also builds for a Pi 2B/3B with a goodtft MHS35 (ILI9486,
-480x320) panel and a USB gamepad** — `make MHS35=1`. See
-[The MHS35 / Pi 3B variant](#the-mhs35--pi-3b-variant); everything in this
-section is the GamePi20/Zero default unless noted.
-
-The display driver, pin numbers and the bring-up approach come from the
-`circle-arcade` project (github.com/chneeb/circle-arcade), which was taken
-through the same hardware first. Its CLAUDE.md documents how each value was
-arrived at and is worth reading alongside this.
-
-### Layout
-
-```
-circle/                                  submodule, pinned to Step51
-configure-gamepi20.sh                    builds Circle RASPPI=1, stashes libs
-configure-mhs35.sh                       builds Circle RASPPI=2, stashes libs
-software/infones/
-├── InfoNES.cpp, K6502.cpp, mapper/      shared with the pico build, untouched
-├── InfoNES_System.h                     the porting seam: 13 functions
-├── main.cpp, CMakeLists.txt             pico platform layer
-├── linux/InfoNES_System_Linux.cpp       reference port, not built
-└── circle/                              this port
-    ├── Makefile                         dispatcher: builds per target dir
-    ├── infones.mk                        shared recipe, run in a build dir
-    ├── main.cpp, kernel.{cpp,h}
-    ├── InfoNES_System_Circle.cpp        the 13 functions, plus NesPalette
-    ├── ST7789DMADisplay.{h,cpp}         GamePi20 panel driver, frames over DMA
-    ├── ILI9486DMADisplay.{h,cpp}        MHS35 panel driver
-    ├── DisplayConfig.h, InputConfig.h   pins and panel settings
-    ├── GamePi20.h                       bridge: emulator <-> kernel
-    ├── pico.h, PicoCompat.h             stand-ins, see below
-    ├── stdshim/                         four C++ headers, see below
-    ├── build-gamepi20/, build-mhs35/    per-target objects + image (gitignored)
-    └── libs/{gamepi20,mhs35}/           per-target Circle .a stash (gitignored)
-```
-
-CMake never looks at `circle/`, so the two builds coexist. The Circle Makefile
-reaches the shared sources by relative path, so nothing is duplicated and
-`git fetch upstream` still merges.
-
-### Build
-
-The two panels need different Circle builds (RASPPI 1 vs 2, and different
-sysconfig), but they coexist: each is built in its own directory against its own
-stashed copy of the Circle libraries, so building one never disturbs the other.
-
-```bash
-# From the repository root, once per panel. Each rebuilds Circle for its chip
-# and copies the resulting .a files into software/infones/circle/libs/<panel>/.
-./configure-gamepi20.sh          # RP Zero, ST7789   -> libs/gamepi20/
-./configure-mhs35.sh             # Pi 2/3, ILI9486   -> libs/mhs35/
-
-cd software/infones/circle
-make                             # -> build-gamepi20/kernel.img
-make MHS35=1                     # -> build-mhs35/kernel7.img
-```
-
-**Once both `libs/` stashes exist, switching panels needs no reconfigure and no
-clean** - just the other `make` line. This works because Circle's *headers* are
-config-independent (the chip difference is `-D` flags and `-mcpu`); only the
-compiled `.a` libraries differ, and those are stashed per panel. The dispatcher
-Makefile passes `RASPPI` on the sub-make command line, which overrides whatever
-the submodule's `Config.mk` currently says, so the app objects are built for the
-right chip regardless of how Circle was last configured. `circle.ld` is tracked
-and config-independent, so both link against the live one.
-
-`infones.mk` runs inside the build directory and finds the sources one and two
-levels up via `VPATH`, flattening the port layer and the shared core into that
-one directory. `make clean` removes the selected target's build dir;
-`make clean-all` removes both.
-
-**Why the configure scripts `makeall clean` first:** a bare `./configure -r N`
-does not invalidate the existing objects - Make cannot see that `RASPPI` or the
-sysconfig flags changed - so an incremental `makeall` silently keeps the
-previous target's objects and you stash the wrong libraries (identical `.a` for
-both panels is the tell). The scripts clean the Circle tree and every linked
-addon before rebuilding.
-
-SD card: `bootcode.bin`, `start.elf`, `fixup.dat` (from `make` in
-`circle/boot`), `config.txt` (copy `boot/config.txt` from this repo, **not**
-`circle/boot/config32.txt` — it is that file plus the pinned core clock),
-`cmdline.txt`, `kernel.img` (from `build-gamepi20/`; the MHS35's `kernel7.img`
-is in `build-mhs35/`), and the games in a `nes/` directory.
-
-`config.txt` also pins the core clock (`core_freq=250`, `core_freq_min=250`,
-above the `[model]` markers) so the SPI rate derived from it stays put. See the
-display notes.
-
-**Hold Up while powering on** to boot into USB mass storage mode instead of the
-emulator - see [USB transfer mode](#usb-transfer-mode).
-
-### Four things the core needs that it does not advertise
-
-Each of these fails in a way that does not point at its cause:
-
-- **`<pico.h>` is included directly** by `InfoNES.cpp`, `K6502.cpp` and
-  `InfoNES_Mapper.cpp`, for `__not_in_flash_func()`. The local `pico.h` takes
-  that name on the include path and defines the pico macros away. It also has
-  to supply `<stdint.h>`, which the real one pulls in — without it `uint16_t`
-  is undeclared and the errors point at `makeTag` instead.
-- **The 137 mappers are `#include`d into `InfoNES_Mapper.cpp`**, so they are
-  not separate translation units. Listing them as objects gives a wall of
-  `'BYTE' does not name a type`.
-- **`<cstddef>`, `<cstdio>`, `<tuple>` and `<algorithm>`** are included, but
-  only `std::min` and `std::max` are ever used. Circle builds with
-  `-nostdinc++`; raising `STDLIB_SUPPORT` to 3 works but links all of libstdc++
-  and then wants `abort`, `getenv`, `printf` and RTTI. `stdshim/` supplies the
-  four headers instead, and Circle stays at its default level.
-- **`NesPalette` belongs to the platform layer**, not the core. It is in
-  `InfoNES_System_Circle.cpp`.
-
-### The palette is big endian RGB565
-
-Carried over from the pico build, and **that is why this port sets
-`ST7789_SWAP_COLOR_BYTES` to TRUE where circle-arcade sets it FALSE** — that
-project's LMI assets are plain RGB565.
-
-Read as plain RGB565 the palette is wrong in a specific way: red and blue
-exchange, so white stays white while sky blue turns beige. Checked against the
-real 2C02 colours, entry 0x21 comes out (255, 230, 238) read straight and
-(57, 190, 255) read byte swapped, against a true (63, 191, 255).
-
-The pico build masks each entry with 32767. That is dropped here: measured
-against the real palette it roughly doubles the error.
-
-### Video path
-
-The core is scanline based. `InfoNES_PreDrawLine(line)` points its line buffer
-at row `line` of a full 256x240 frame, so the frame accumulates with no copying,
-and `InfoNES_LoadFrame()` hands the whole thing over at once.
-
-That is deliberately simpler than the pico build's ping-ponged scanline DMA,
-which exists because an RP2350 has 264 KB of RAM. A Pi has 512 MB, and
-`ST7789DMADisplay::SetArea` already returns while the frame is still going out,
-so the next frame is emulated during the transfer either way.
-
-#### Full width, and the frame rate it costs
-
-The picture fills the panel: `NES_FILL_WIDTH` is 1. That is the more faithful
-image rather than a stretch - NES pixels are not square, and on a 4:3 set
-256x240 is displayed as 320x240 - and 256 to 320 is exactly 4:5, so every fourth
-pixel doubles and nothing else shifts. The scale uses a precomputed
-source-column table, the same approach as nesemu (`spi_lcd.c`, `scaleX[]`).
-
-It costs bandwidth. Against the 16.64 ms budget of one frame:
-
-| | frame time | |
-|---|---|---|
-| 320 px @ 62.5 MHz | 19.7 ms | every second frame - 30 Hz picture |
-| 320 px @ 87.5 MHz (default) | 14.0 ms | every frame - 60 Hz picture |
-| 320 px @ 100 MHz | 12.3 ms | every frame, but degrades the panel |
-
-**The picture rate is set from `boot/config.txt`, not from a rebuild.** The bus
-rate is `ST7789_CLOCK_DIVISOR` (4) into the core clock as measured once at
-boot, so `core_freq` is the only knob:
-
-| `core_freq` | bus | picture |
-|---|---|---|
-| 250 | 62.5 MHz | 30 Hz, gentler on the battery |
-| 350 (shipped) | 87.5 MHz | 60 Hz |
-
-Boot holding Up for USB transfer mode, edit the line, power cycle. No toolchain
-involved. `ST7789_CLOCK_CEILING` caps the result at 90 MHz whatever `core_freq`
-says, because an unpinned core caught boosting at boot would divide to exactly
-the 100 MHz that degrades this panel.
-
-The derivation is `CST7789DMADisplay::TargetClock()`, which reads the core
-**once** and caches it — the first call is the display's own constructor
-argument, before anything has had a chance to load the core and move it. A
-target that drifted with the core is precisely what `SetTargetClock()` exists
-to correct for, so re-reading would cancel the whole arrangement out.
-
-**The display rate looks after itself.** `InfoNES_LoadFrame()` drops a frame if
-the previous one is still going out, rather than waiting for the bus. Waiting
-would stall the emulator and cost the game its speed and its audio pitch;
-dropping only costs smoothness. So the picture runs as fast as the bus allows
-and the game always runs at the right speed.
-
-That matters because **the core clock does not stay put on its own**. It is
-roughly 250 MHz idle and 400 under load, and Circle measures it once at init,
-computes the SPI divisor and never looks again - so an uncontrolled core takes
-the bus rate with it. At divisor 4 that is 62.5 MHz at core 250 and 100 MHz at
-core 400, and 100 degrades this panel until the core drops back.
-
-Two things keep it in hand, and either would do on its own:
-
-- **`config.txt` pins the core**, and `boot/config.txt` in this repo is the
-  copy to use — it has `core_freq`/`core_freq_min` already in the right place.
-  **These must sit above the `[pi4]`/`[cm4]` markers.**
-  Anything after a `[model]` filter applies only to that model, so a `core_freq`
-  at the end of the file is silently ignored on a Zero - which is exactly what
-  happened for several rounds here, and is why an earlier version of this note
-  wrongly claimed the firmware ignores `core_freq` altogether. It does not; it
-  was in the wrong section.
-- **`CST7789DMADisplay::SetTargetClock()` re-aims the bus** once a second from
-  `CKernel::WaitForNextFrame()`, holding it at `TargetClock()` whatever
-  the core is doing. Re-requesting the rate is not enough by itself:
-  `CSPIMasterDMA` divides by the core rate it captured at construction, equally
-  stale, so the request is scaled by how far the core has moved since. With the
-  core pinned this is a no-op; it is the belt to config.txt's braces, and it
-  covers the case where the pin is ever lost.
-
-The menu's status line shows the current core clock (which still moves) and the
-held bus rate.
-
-##### The bug that made all of this look like a clock problem
-
-`InfoNES_System_Circle.cpp` did not include `DisplayConfig.h`, so
-`NES_FILL_WIDTH` was undefined there - and an undefined name in `#if` is
-silently 0. The scaling was compiled out and the 256 wide buffer was sent, while
-`kernel.cpp`, which does include the config, set a 320 wide window. `SetArea`
-then read 153,600 bytes out of a 122,880 byte buffer, past its end and with
-every row offset by 64 pixels.
-
-That garbling was blamed on the SPI clock, and 87.5, 100 and 125 MHz were each
-condemned on the strength of it. Once the include was added, 100 MHz ran fine.
-**`-Wundef` would have caught this** and is worth adding to the build.
-
-`NES_FIRST_SCANLINE=0` and `NES_LAST_SCANLINE=239` are set in the Makefile;
-they are the only two of the pico build's compile definitions that reach
-`InfoNES.cpp` itself.
-
-### Display
-
-ST7789VW, 240x320 native, driven as 320x240 landscape. `ST7789DMADisplay` sends
-frames over DMA rather than the polled writes Circle's own `CST7789Display`
-uses. Three things about Circle's DMA SPI that the headers do not make obvious:
-
-- `StartWriteRead` asserts `nCount <= 0xFFFF`, but a frame is bigger, so it
-  goes out in chunks of 61,440 chained through the completion routine.
-- It also asserts a non-null read buffer. Not waste: with no RX DMA the receive
-  FIFO is never drained and the controller stalls.
-- Chip select is driven by hand so it can stay low across every chunk of one
-  frame; letting the peripheral toggle CE0 would break the RAMWR stream at each
-  chunk boundary.
-
-The panel is mounted upside down; MADCTL `0xB0` turns the picture around in
-hardware at no cost. `ST7789_TEST_PATTERN` in `DisplayConfig.h` draws bars,
-a border and corner markers and stops — the quickest way to separate wiring,
-orientation and colour order from emulator problems.
-
-### Input
-
-The board's buttons on GPIO, sampled once per frame in `CKernel::ReadPad()` and
-handed over by `InfoNES_PadState()`. Active low with internal pull-ups; no
-debounce needed at that rate. The map is the table at the top of `kernel.cpp`
-and is the only place any of this lives.
-
-| Board button | BCM | NES |
-|---|---|---|
-| A | 23 | **B** |
-| B | 4 | **A** |
-| X | 22 | B |
-| Y | 17 | A |
-| Up / Down / Left / Right | 12 / 20 / 21 / 13 | D-pad |
-| SELECT / START | 16 / 26 | Select / Start; together, quit to the ROM menu |
-| TL / TR | 5 / 6 | volume, not the pad — see below |
-
-**A and B are crossed on purpose.** The board's silkscreen does not follow the
-convention NES games expect, where A is the primary action and falls under the
-thumb on the right; mapped literally it plays wrong. Swapping the two lines
-back gives the literal mapping.
-
-X and Y are not spare in any useful sense — they duplicate A and B. If
-something better comes up (a reset combo, an on-screen indicator) they are the
-buttons to take.
-
-**TL and TR work the volume**, not the pad: TL down, TR up, both together to
-mute and unmute. Nothing is lost by taking them, as SELECT and START both have
-buttons of their own.
-
-A step is taken when a button is **released**, not pressed. Two buttons are
-never pressed at quite the same moment, so acting on the press would step the
-volume for whichever arrived first every single time the mute chord was used.
-Waiting for the release lets the chord be recognised first and the step
-suppressed. The cost is that the change lands on the release, which nobody can
-perceive for a volume control and would be wrong for anything twitchy.
-
-#### USB gamepad (optional, alongside the GPIO buttons)
-
-A USB gamepad works **in addition to** the GPIO buttons on the GamePi20, gated by
-`USB_GAMEPAD` in `InputConfig.h` (default on; set 0 to leave the USB host stack
-out entirely). `ReadPad()` is one function that ORs the two sources - GPIO
-buttons and pad - and merges their L/R volume signals, so either can drive the
-game. Hot-plug works (`UpdatePlugAndPlay` every frame, as on the MHS35). The pad
-decode is the same "SimpleGamePad" bit layout the MHS35 uses (see
-[the MHS35 input section](#the-mhs35--pi-3b-variant)); a *different* pad model
-may need its bits read off with a menu readout.
-
-**The one constraint is the Zero's single USB OTG port: host (a pad) or device
-(the mass-storage gadget), never both.** It is resolved by latching the choice
-once at boot. `Initialize()` sets `m_bUSBGadgetBoot = UpHeldAtBoot()` and only
-brings the USB host up (`m_bUSBHostActive`) when Up is *not* held; `Run()` uses
-that latch to enter [USB transfer mode](#usb-transfer-mode) or the emulator.
-`PollGamePad()` no-ops unless `m_bUSBHostActive`, so gadget mode - which calls
-`ReadPad()` to catch START - never touches the uninitialised host and cleanly
-sees GPIO only. `m_USBHCI` is still *constructed* in gadget mode (it is a
-member), but never `Initialize()`d, so it does not claim the controller; gadget
-mode is confirmed to still work with it present.
-
-The MHS35 has no GPIO buttons, so there `USB_GAMEPAD` is the only input and a
-failed host is fatal; on the GamePi20 a failed host is not fatal - the buttons
-carry on.
-
-### Sound
-
-This section is the PWM jack path, used undocked. When docked (HDMI connected at
-boot) audio routes to HDMI instead - see [HDMI audio](#hdmi-audio-docked).
-
-PWM on GPIO 18, mono, 22050 Hz (`pAPU_QUALITY` is 2 in `InfoNES_pAPU.h`). The
-APU produces 8 bit unsigned, which Circle takes directly as
-`SoundFormatUnsigned8`, so nothing is converted. The five channels - two pulse,
-triangle, noise, DPCM - are averaged, as the reference ports do.
-
-Volume is a percentage applied while mixing: the channels are summed and
-scaled by `volume / 500`, so **50 is unity** — the plain average the reference
-ports use. 100 is twice that and clips the loudest passages. A single NES
-channel only reaches a fifth of full scale, which is why unity is quiet to
-begin with. Muting is separate state, so the level survives it; `GetVolume()`
-returns 0 while muted and nothing downstream knows.
-
-`VOLUME_DEFAULT` is **15**, well below unity: the board drives a small speaker
-straight off the PWM pin, and TL/TR step up from there. Starting low costs a
-couple of presses; starting too loud cannot be taken back.
-
-`CPWMSoundBaseDevice` with the queue API: `AllocateQueue`, `SetWriteFormat`,
-`Start`, then `Write` per frame. 100 ms of queue. Anything that does not fit is
-dropped rather than waited for, so audio never holds up a frame.
-
-**Two traps, either of which gives perfect silence with everything apparently
-working:**
-
-- `InfoNES_GetSoundBufferSize()` must return **room left**, not data queued.
-  The APU clamps how much it generates to it
-  (`InfoNES_pAPUHsync` -> `std::min(bufferLeft, n)`), so returning Circle's
-  `GetQueueFramesAvail()` - which is frames *waiting to be sent*, despite the
-  name - deadlocks: an empty queue reads as no room, so nothing is generated,
-  so the queue stays empty. Use
-  `GetQueueSizeFrames() - GetQueueFramesAvail()`.
-- **`APU_Mute` starts at 1** (`InfoNES.cpp:261`) and the platform layer owns
-  clearing it; the pico build does it in `main.cpp`. While set,
-  `InfoNES_pAPUHsync()` zeroes all five wave buffers and `K6502_rw.h:386` drops
-  APU register writes. `InfoNES_SoundOpen()` clears it here.
-
-If sound ever goes quiet, the fastest split is a test tone straight to
-`CKernel::SoundOpen`/`SoundWrite` before the emulator starts: audible means the
-Circle half is fine and the emulator is not feeding it.
-
-### Frame pacing
-
-The menu's status line reports the frame rate the **last game** achieved,
-snapshotted when the menu opens - the menu is paced by the same code, so a live
-reading would just measure the menu. Expect 60 or 61: the target is 60.0988 Hz
-and counting whole frames in a one second window lands either side of it.
-
-**This is the game (paced) rate, NOT the picture rate.** The counter increments
-in `WaitForNextFrame`, which runs once per emulated frame unconditionally; the
-actual present is separately skipped when the bus is still busy
-(`GamePi20_DisplayBusy`). So the number confirms the emulation runs at the right
-speed for its region (60 NTSC, 50 PAL) - it does not say how many frames reached
-the panel. On a bandwidth-limited panel the picture can be half that while this
-still reads 60/50 (see the MHS35 Speed note). A true picture-rate readout would
-need a second counter incremented only on an actual present.
-
-InfoNES has no PAL support at all, so the core always runs 262 scanlines at the
-NTSC rate. The platform layer corrects most of what that costs a PAL ROM — see
-[Region](#region-ntsc-and-pal) below.
-
-`InfoNES_LoadFrame()` presents and then waits, in that order - the frame is
-going out over DMA during the wait, so the transfer costs nothing extra while
-it fits in the period.
-
-The period is 16639 us, NTSC's 60.0988 Hz, not the flat 16666 the pico build
-uses. The deadline is carried forward rather than set from whenever the wait
-ended, which is what that build does and what makes it drift. A frame that
-overruns writes the lost time off instead of making it up: catching up means
-sprinting through the frames after it, which looks worse than one late frame.
-
-### Region (NTSC and PAL)
-
-A PAL game on NTSC timing expects 50 frames a second and gets 60.1, so it plays
-about 20% fast with the music pitched up to match. Two constants in the
-platform layer fix that, and the shared core is not touched:
-
-- **Frame period 19997 µs** instead of 16639 (50.007 Hz against 60.0988).
-  `GamePi20_SetFramePeriod()`, set from `InfoNES_ReadRom()`.
-- **Sound device opened at 18347 Hz** instead of 22050.
-
-The second one is not optional and is not obvious. The APU's output per second
-is tied to the frame rate — it generates a fixed number of samples per scanline
-(`ApuQual[]` in `InfoNES_pAPU.cpp`, 22050/60/262 of them) — so pacing at 50 Hz
-produces five sixths as many samples a second. Left at 22050 that is a
-permanent underrun, breaking up fifty times a second. Opening at five sixths of
-the rate balances it *and* fixes the pitch in the same stroke: samples computed
-for 22050 Hz played at 18347 come out a factor 0.83207 lower, against the
-0.83208 a PAL game wants. One change, both problems.
-
-`CKernel::SoundOpen()` rebuilds the device when the rate changes, since
-`CPWMSoundBaseDevice` takes its rate at construction and going from an NTSC
-game to a PAL one changes it.
-
-**A happy accident:** the APU frame counter ticks per scanline, so slowing to
-50 Hz puts it at 240 × 50/60 = 200 Hz, which is the real PAL rate. Envelopes
-and sweeps come right for free.
-
-**What is still wrong.** A PAL machine has 312 scanlines and correspondingly
-more vblank; this still has 262. Games that do heavy work in vblank, or time
-raster effects to the longer frame, can still misbehave. Fixing that means real
-PAL support in the core, which would cost the untouched-upstream property.
-
-**Detection is deliberately half-blind.** `NesRegion.h` believes only a NES 2.0
-header — byte 7 bits 2–3 == 2, then byte 12 bits 0–1, where 1 is PAL. iNES
-1.0's PAL bit at byte 9 bit 0 is ignored, because practically every dump leaves
-it clear whatever the game is, so reading it would mislabel PAL ROMs as NTSC
-far more often than it helped. An undetected PAL ROM behaves exactly as it did
-before, which is the safe way to be wrong.
-
-`NesRegion.h` is the single copy of that bit twiddling, used by both the
-emulator side and the ROM menu, so the letter shown in the list and the timing
-actually used can never disagree about a file. It lives at the top of
-`software/infones/` rather than in `circle/`, because **the pico-sdk port uses
-it too** — Circle's `-I $(INFONES)` already reached it there, so no include
-changed when it moved.
-
-To check a ROM by hand: `xxd -l 16 game.nes`, then read bytes 7 and 12.
-
-### The region column in the ROM menu
-
-Each row is prefixed with one letter, read from the file's header once during
-`Scan()` — sixteen bytes per file, never while drawing:
-
-| | |
-|---|---|
-| `N` | NTSC |
-| `P` | PAL — paced at 50 Hz, see above |
-| `M` | multi-region |
-| `D` | Dendy |
-| `?` | iNES 1.0 header: **not known** |
-
-**`?` rather than `N` for an unknown region, and that distinction is the whole
-point of the column.** Most dumps in the wild are iNES 1.0, so calling them
-NTSC would put a confident letter on exactly the case worth seeing — a PAL game
-whose header never admitted to it, which will run 20% fast with nothing on
-screen to explain why. `?` says "this one is on its own".
-
-### Tearing the sound device down
-
-`CPWMSoundBaseDevice::Cancel()` only *requests* the stop — the header says it
-"takes effect after a short delay" — and the destructor does not wait. Deleting
-straight after the Cancel tears the DMA buffers down underneath a transfer that
-is still running, and the machine hangs.
-
-`CKernel::SoundClose()` now spins on `IsActive()` first, bounded at 100 ms so a
-device that never goes idle costs a moment's silence rather than the whole
-machine.
-
-This was latent for a long time because nothing called `SoundClose()` during
-play. It only became reachable when PAL pacing arrived, since switching between
-an NTSC and a PAL ROM is the one path that has to reopen the device at a
-different rate — so the symptom was "loading a ROM fails, but only if the
-previous game was from the other region".
-
-### ROM menu
-
-`RomMenu.{h,cpp}`. Lists the `.nes` files in `/nes` on the card, Up and Down to
-move, A or START to launch, SELECT + START to quit back to it.
-
-Drawn with `C2DGraphics`, which comes free: `ST7789DMADisplay` is a `CDisplay`,
-so `C2DGraphics` attaches straight to it and brings `DrawText` and Circle's
-built-in fonts along. No font assets, nothing extra on the card. The menu uses
-the whole 320x240; the emulator keeps handing its 256x240 frame to the display
-directly, and the two never draw at once.
-
-**The loop belongs to InfoNES, not to the kernel.** `InfoNES_Main()` runs
-`InfoNES_Menu()` then `InfoNES_Cycle()`, over and over; `PAD_SYS_QUIT` in
-`InfoNES_PadState()` unwinds out of the cycle (`InfoNES.cpp:864`, checked once
-a scanline) and lands back in the menu. So the ROM picker *is*
-`InfoNES_Menu()`, and `InfoNES_Load()` - which releases the old ROM, reads the
-new one and resets - is all the teardown a game change needs. An earlier
-version drove this from `CKernel::Run()` instead, which meant quitting would
-have restarted the same ROM.
-
-The menu blacks out the whole panel before returning. That matters when
-`NES_FILL_WIDTH` is 0 and the emulator only writes the 256 wide strip in the
-middle - the menu's background would otherwise stay in the bars either side for
-the whole game.
-
-Presses are edge-detected against a snapshot taken when the menu opens: at
-60 Hz a held button runs through the list in well under a second, and the quit
-chord means SELECT and START are usually still down on the way in.
-
-### Underruns must pad with the level we output
-
-The mix is offset so that **silence is 128, not 0**:
-
-```c
-int nValue = 128 + (nSum * nVolume) / 500;
-```
-
-This is not cosmetic. The APU's silence is 0, which is 0% PWM duty - the bottom
-rail. Circle pads an underrun with its null frame, and for PWM that is half
-scale (`CSoundBaseDevice` fills it with `m_nRangeMax / 2`, and the hardware
-format is `SoundFormatUnsigned32` with range 0..m_nRange-1). With silence at 0,
-every underrun stepped the output half of full scale and back - a click, sixty
-times a second, heard as a steady chug under otherwise correct music.
-
-Two things about that symptom are worth remembering, because they misdirect:
-
-- **Muting made it no better.** Muting drives the samples to 0, the value
-  *furthest* from the null frame, so it made each step larger. That ruled out
-  the sample data as the source and sent the search towards electrical coupling
-  from the display's SPI bursts, which was wrong.
-- **circle-arcade does not have the problem**, with the same board, the same
-  GPIO 18 and the same three PWM options. It uses `CPWMSoundDevice` for one-shot
-  buffers, so it is never streaming and never underruns. The difference is the
-  class, not the configuration - which is what finally pointed at the null
-  frame.
-
-Centring costs half the dynamic range; the divisor of 500 rather than 250 keeps
-volume 50 at the level the reference ports produce, and the volume control makes
-the rest back. Muting is now genuinely silent, since 128 is exactly the null
-level.
-
-`SKIP_DISPLAY` in `DisplayConfig.h` remains from that search: it runs the
-emulator and its sound but never sends a frame, which separates anything
-audible into "follows the display" and "does not".
-
-### USB transfer mode
-
-Holding **Up at power-on** boots into USB mass storage instead of the emulator:
-the SD card appears as a drive on an attached PC. `CKernel::UpHeldAtBoot()`
-reads the pin once after the pull-ups settle - latched into `m_bUSBGadgetBoot`
-in `Initialize()` so the USB host is left alone (see
-[USB gamepad](#usb-gamepad-optional-alongside-the-gpio-buttons)) - and `Run()`
-hands to `RunUSBGadget()`.
-
-Deliberately stateless - nothing is written and no flag survives a boot, so a
-plain power cycle is always an emulator again and the device cannot be stranded
-in transfer mode. The file system is never mounted in this mode either, so the
-two sides never hold the same FAT.
-
-Three things Circle's gadget support requires, each of which failed silently
-when missing:
-
-- **A valid USB vendor ID.** Circle ships `USB_GADGET_VENDOR_ID` as `0x0000`,
-  which `CDWUSBGadget::Initialize()` rejects outright, so a gadget with the
-  default never starts. `USB_GADGET_VID`/`_PID` in `InputConfig.h` pass
-  `0x1209:0x0001` (pid.codes, the open-source VID) explicitly.
-- **The gadget must never be destroyed** - `~CUSBMSDGadget()` is `assert(0)`.
-  It is heap allocated and leaked on purpose; the only way out is a reboot.
-- **Wait for the async frame before touching USB.** `SetArea` returns while the
-  DMA is still running, so halting or reconfiguring mid-transfer leaves half a
-  screen - which is what a failed gadget start looked like before the wait was
-  added.
-
-`CUSBMSDGadget::Update()` does the actual block I/O rather than just pumping
-state, so it cannot be called from the 16 ms game loop - which is the other
-reason this is a separate boot mode rather than something offered mid-game.
-
-Links `lib/usb/gadget/libusbgadget.a` and `lib/usb/libusb.a`. `MachineModelZeroW`
-is on the gadget-capable whitelist in `dwusbgadget.cpp`.
-
-### Battery backed SRAM
-
-Carts that declare a battery (`ROM_SRAM`, from the iNES header) keep their 8 KB
-at `0x6000-0x7fff` in `<game>.sav` next to the ROM in `/nes`. All of it is in
-`InfoNES_System_Circle.cpp`; no new files, so the Makefile is untouched.
-
-This is the cart's own battery, **not a save state**. Zelda and Final Fantasy
-keep their slots; a passwords game still uses passwords.
-
-Loaded in `InfoNES_Menu()` *after* `InfoNES_Load()`, which is the only correct
-point: `InfoNES_ReadRom()` zeroes SRAM and `InfoNES_Reset()` is what sets
-`ROM_SRAM`, so neither is known before it returns.
-
-**Flushed every 300 frames, not on quit.** The device is switched off mid-game
-far more often than it is quit to the menu, so a quit-only flush would lose
-most saves. Five seconds bounds the loss.
-
-**The trigger is a memcmp against a shadow copy, not `SRAMwritten`.** That flag
-is set by *any* write to the region, and plenty of games use the area as
-scratch work RAM and set it every frame — flushing on it would rewrite an
-identical 8 KB forever. Comparing against what is already on the card costs a
-few microseconds at 0.2 Hz and writes only on a real change.
-
-**Written to a `.tmp` and swapped in, never over the `.sav` in place.** The
-flush is periodic and unannounced, so the machine is most likely to be switched
-off during exactly this. Writing in place means truncating a good save and then
-taking milliseconds to replace it — power off in between and everything is
-gone. Building beside it makes the worst case a throwaway `.tmp` and a `.sav`
-a few seconds stale.
-
-The swap is `f_unlink` then `f_rename` (FatFs will not rename onto an existing
-name), so there is still an instant with no `.sav`. It is metadata rather than
-8 KB of data — microseconds against milliseconds — and `LoadSRAM()` falls back
-to the `.tmp` to cover it. A file of the wrong length from either name is
-rejected rather than half loaded.
-
-The flush sits between the frame present and `GamePi20_WaitForNextFrame()`, so
-it comes out of the slack already in the frame rather than adding to it, and
-EMMC is a different peripheral from the panel's SPI so it does not disturb the
-transfer in flight.
-
-### The MHS35 / Pi 3B variant
-
-The same Circle port also builds for a **goodtft MHS35 (ILI9486, 480x320) on a
-Raspberry Pi 2B/3B**, selected at build time. It is a second panel and board
-sharing everything above; only the display driver, the scaling, and the input
-differ. Verified on a Pi 3B: menu, game video and gamepad all working.
-
-```bash
-./configure-mhs35.sh              # from the repo root, once (RASPPI=2 + stash)
-cd software/infones/circle
-make MHS35=1                       # -DPANEL_MHS35 -> build-mhs35/kernel7.img
-```
-
-`configure-mhs35.sh` builds Circle `RASPPI=2` and stashes its libraries under
-`libs/mhs35/` (see the Build section above for how the two panels coexist).
-`RASPPI=2` boots on both Pi 2B and Pi 3B (shared peripheral base) and produces
-`kernel7.img`, which the firmware auto-selects. It configures Circle **without**
-the Zero-only `*_ON_ZERO` PWM audio symbols, so audio routes to the Pi's real
-jack; see Sound below. SD card: MBR + FAT32 (a GPT
-card leaves a Pi 3B dead at power-on), the Circle boot files, `config.txt`
-(a `config32.txt` with **`core_freq=250` + `core_freq_min=250` added above the
-`[pi4]`/`[cm4]` markers** — the SPI rate is a divisor of the core clock, so
-pinning the core keeps it stable; see Speed below), `kernel7.img`, and
-`/nes/*.nes`.
-
-**Panel selection.** `DisplayConfig.h` branches on `PANEL_MHS35` and defines a
-`CPanelDisplay` typedef — `CILI9486DMADisplay` or `CST7789DMADisplay`, same
-constructor signature, both `CDisplay` subclasses — so the kernel treats them
-alike. The Makefile compiles only the selected driver. The historical `ST7789_*`
-config names are reused for whichever panel is built.
-
-**The ILI9486 needs a 16-bit register interface (`regwidth = 16`) — the one
-non-obvious thing.** Every command and parameter goes out as a 16-bit word
-(`0x00` high byte, value low byte), matching the goodtft `mhs35` overlay
-(`dmesg`: `regwidth = 16`) and Linux fbtft's `write_reg16_bus8`. Sending 8-bit
-commands leaves the controller latching half a word each time and it desyncs
-forever, staying **dead white with no other symptom**. `ST7789` is a true 8-bit
-controller, so this is ILI9486-specific and cost a long diagnostic session
-(register dumps to SD all read correct) before the Linux driver revealed it.
-`CILI9486DMADisplay` does the 16-bit framing in `Command`/`Data`; the DMA pixel
-path (RGB565, chunked, hand-CS) is identical to `ST7789DMADisplay`. Other
-confirmed facts: SPI **mode 0**, hardware **CE0**, LCD has **no MISO** (touch is
-on CE1), backlight hardwired on, MADCTL **0xE8** (landscape, rotate-270).
-
-**Scaling.** The NES 256x240 frame is nearest-neighbour scaled to fill 480x320
-in both axes (`ScaleFrame` in `InfoNES_System_Circle.cpp`, now with a row table
-as well as a column table; on the GamePi20 the row table is the identity and it
-is the old width-only behaviour). It fills the panel, slightly wide (panel 3:2,
-NES 4:3), the same trade the GamePi20 makes.
-
-**Input is a USB gamepad**, not GPIO buttons (`ReadPad` branches on
-`PANEL_MHS35`). The HCI + discovery + hat/axis normalisation are lifted from
-`circle-arcade`, which uses the same pad. That pad is a **"SimpleGamePad"**
-whose bits do NOT follow Circle's semantic button names — read off the hardware:
-
-| X | A | B | Y | L | R | Select | Start |
-|---|---|---|---|---|---|---|---|
-| 0x01 | 0x02 | 0x04 | 0x08 | 0x10 | 0x20 | 0x100 | 0x200 |
-
-Circle's `GamePadButtonA` is `0x200`, which is actually this pad's **Start** —
-mapping by name sent Start to NES A. NES A←A, B←B, Select←Select, Start←Start;
-d-pad via the normalised `GamePadButtonUp/Down/Left/Right`. L/R work the volume
-(see Sound); X/Y are free.
-
-The pad is **hot-pluggable**: `PollGamePad` runs `UpdatePlugAndPlay` every frame
-(cheap - `InfoNES_PadState` is once a frame, in vblank), so an unplug fires
-`GamePadRemovedHandler` (clears `m_pGamePad`; `ReadPad` then returns 0, no stuck
-buttons) and a re-plug is re-detected. Discovery scans `upad1..upad4` rather
-than assuming index 1, since a re-plugged pad can come back on a higher slot.
-
-**USB transfer mode is compiled out** (`#ifndef PANEL_MHS35`): the Pi 2B/3B USB
-is host-only behind the LAN9514 hub and cannot be a gadget at all.
-
-**Sound** goes to the Pi's 3.5mm jack. `CPWMSoundBaseDevice` picks the analog
-audio pins (GPIO 40/41, via Circle's virtual `GPIOPinAudioLeft/Right`)
-automatically on a Pi 3 when the `*_ON_ZERO` symbols are absent — so it works
-with no pin config, just `SOUND_ENABLED 1`. The whole InfoNES→queue→PWM path is
-the same code the GamePi20 uses. The one board difference: the jack is
-**stereo**, so `SoundOpen` sets 2 channels and `SoundWrite` duplicates each mono
-NES sample to L+R (`#ifdef PANEL_MHS35`); writing 1 channel left the right side
-undriven, heard as noise. The **L/R shoulders work the volume** (L down, R up,
-both together mute/unmute) — the same `UpdateVolume` state machine the GamePi20
-uses on its TL/TR, now taking the two button states as parameters so the GPIO
-and gamepad paths share it. Starts at `VOLUME_DEFAULT` (15, low) and is not
-persisted across reboots.
-
-**Speed.** The SPI bus requests 100 MHz — `CILI9486DMADisplay`'s `SPI_CLOCK_HZ`,
-held by `SetTargetClock` (re-aimed once a second against the current core,
-mirroring the ST7789 path) with a 120 MHz hard ceiling. At the pinned
-`core_freq=250` the divisor is ÷2, so the **actual bus is ~125 MHz** - the menu
-prints 100 (the request), the wire runs 125 (250 ÷ 2). **Pin the core**
-(config.txt): unpinned, a boost to ~400 would double the rate between re-aims.
-
-**~125 MHz is this panel's real safe ceiling, NOT the 133 Linux reports.**
-`core_freq=266` (÷2 = 133 MHz actual) was tried and **white-screened** - the
-init commands corrupt at that rate on this wiring, whatever `fbtft` claims. 125
-works, 133 does not; treat anything above 125 as unsafe here. (An absolute
-request would also be dangerous: at core 250, requesting 133 divides to 1 =
-250 MHz. If SPI_CLOCK_HZ is ever raised, make it divisor-derived like the ST7789
-path so a wrong core can only slow it, not overspeed it.)
-
-**Picture rate is not the FPS the menu shows** (see Frame pacing - that is the
-game/paced rate). The picture rate is how many frames clear the bus: a full
-480x320 is 307 KB, ~19.7 ms at 125 MHz. Against NTSC's 16.6 ms budget that
-overruns -> every other frame -> **~30 Hz picture** (game still 60). Against
-PAL's 20 ms budget it fits -> **~50 Hz picture**. So on the MHS35, PAL is
-full-rate and full-fill-correct (see aspect note); NTSC is the half-rate,
-stretched one.
-
-**`mhs35probe/`** is a standalone throwaway bring-up tool (its own Makefile,
-shares nothing but the driver). It went through register-dump diagnostics, a
-polled colour-bar test, and a DMA/landscape/scaling test; its final state drives
-`CILI9486DMADisplay` directly. Handy for isolating a panel problem from the
-emulator.
-
-### Simultaneous HDMI output (both boards, video)
-
-The emulator drives **HDMI at 640x480 at the same time as the SPI panel** -
-handheld panel plus a docked-TV view - on both the MHS35/Pi 3B and the
-GamePi20/Pi Zero. Verified on hardware. Gated by `HDMI_OUTPUT` in
-DisplayConfig.h (1 for both panels now). Docked play (a monitor connected at
-boot) also switches the GamePi20's panel off and routes NTSC audio over HDMI -
-see [Docked mode](#docked-mode-hdmi-only) and
-[HDMI audio](#hdmi-audio-docked) below.
-
-**Independent hardware, no contention.** HDMI is the VideoCore's framebuffer
-(`CBcmFrameBuffer`), scanned out by the GPU on its own; the SPI panel is
-Circle's DMA. So both run at once, and HDMI has **none of the SPI bandwidth
-wall** - it shows the full 60 Hz (NTSC) / 50 Hz (PAL) while the SPI panel keeps
-its bandwidth-limited rate, both from the one emulation.
-
-**How it is wired:**
-- `CKernel::PresentHDMI(pSrc, srcW, srcH)` nearest-neighbour scales any RGB565
-  source to fill the 640x480 framebuffer, and **byte-swaps each pixel**: the NES
-  palette and the C2DGraphics buffer are big-endian RGB565 (for the RGB565_BE
-  panel), the framebuffer is native RGB565. Source tables are recomputed only
-  when the source size changes, so the game path stays free.
-- The **game** calls it with the raw 256x240 frame from `InfoNES_LoadFrame`
-  (`GamePi20_PresentHDMI`), every frame.
-- The **menu** reaches HDMI too: `CRomMenu::PushDisplay()` does the panel
-  `UpdateDisplay()` then mirrors the C2DGraphics off-screen buffer
-  (`GetBuffer()`, panel size) to HDMI. All three menu update points call it, so
-  every menu state shows on both.
-- **Detection is by EDID, not by framebuffer init.** `HdmiConnected()` reads
-  EDID block 0 over the VideoCore mailbox (`PROPTAG_GET_EDID_BLOCK`); only a
-  real display answers `EDID_STATUS_SUCCESS`. **`CBcmFrameBuffer::Initialize()`
-  must NOT be used as the test** - the firmware allocates a framebuffer at a
-  default mode whether or not anything is plugged in, so it succeeds with no
-  monitor, and keying the panel-off on that darkened the handheld screen. The
-  framebuffer is created only when EDID says a monitor is there; otherwise
-  `m_pHDMI` is 0 and every HDMI call is a no-op. Read once at boot, so this is a
-  "connect before power-on" output, not hotplug. (`config.txt` here has no
-  `hdmi_force_hotplug`, so the probe is honest.)
-
-**Notes / caveats:**
-- Colours are byte-swapped as above; if HDMI colour ever looks wrong the swap or
-  the framebuffer's RGB-vs-BGR order is the first thing to check.
-- The menu mirror assumes the C2DGraphics buffer row stride equals its width; if
-  the menu is ever skewed on HDMI, use the real stride.
-- 640x480 fill is correct 4:3 by the CRT convention; the aspect note below still
-  applies to the *panel*, not HDMI (HDMI has the bandwidth to be correct).
-- **Pi Zero is single-core** (ARM11) with no offload, yet runs the game at speed
-  with HDMI + panel at 640x480 - confirmed. When docked it does not even pay the
-  panel cost: its backlight is GPIO, so the GamePi20 switches the panel off (see
-  Docked mode). The MHS35's backlight is hardwired on, so it keeps both.
-
-### Docked mode (HDMI-only)
-
-When a monitor is connected at boot, the port treats the device as *docked* and
-runs one display at a time rather than two - the panel is redundant with a TV in
-front of you. This is per board, via `TFT_OFF_WHEN_HDMI` in DisplayConfig.h:
-
-- **GamePi20: 1.** The panel stops being fed and its backlight (a real GPIO) is
-  switched off, so it goes genuinely dark. `GamePi20_PanelActive()` returns
-  false; the game (`InfoNES_LoadFrame`) and the menu (`CRomMenu::PushDisplay`)
-  skip **both** the 256->320 scale and the SPI transfer, saving the work rather
-  than hiding it - ~0.5-1 ms/frame back on the single-core Zero.
-- **MHS35: 0.** Its backlight is hardwired on, so a panel that stopped being fed
-  would sit lit showing stale GRAM (reads as white). It keeps mirroring to both,
-  which the Pi 3B's spare cores make nearly free.
-
-The switch is decided once at boot from `HdmiConnected()` (EDID), so it is
-dock-and-boot, not hotplug. Undocked, `m_bPanelActive` stays true and the
-handheld path is byte-for-byte as before.
-
-### HDMI audio (docked)
-
-Docked audio goes out over HDMI instead of the PWM jack, on both boards and for
-both regions. `CHDMISoundBaseDevice` is a `CSoundBaseDevice`, so it takes the
-same queue API (`AllocateQueue`/`SetWriteFormat`/`Write`) the PWM path uses;
-`m_pSound` is a base-class pointer that holds whichever device is open. The HDMI
-device always runs at **44100** (HDMI needs a standard rate; the APU's 22050 and
-~18347 are not), and the APU's samples are rate-converted up to it. The routing
-decision is in `InfoNES_SoundOpen` (which knows the region) via
-`GamePi20_HdmiActive()`, handing over the APU's effective input rate:
-
-- **NTSC (22050):** exact 2:1, so each sample is written **twice** - correct
-  pitch, no resampler. The doubling is in `SoundWrite` (two stereo frames per
-  sample, mono duplicated to L/R since HDMI is stereo).
-- **PAL (~18347):** a fractional 2.4037:1, done by a **streaming linear
-  resampler** in `SoundWrite`. Stretching the ~18347/s stream over 44100/s in
-  real time drops the pitch to 0.83 - exactly what the slow PWM clock gives PAL
-  on the jack (see [Region](#region-ntsc-and-pal)), done in software because
-  HDMI cannot be clocked slow. The resampler state (a 16.16 phase accumulator
-  and the previous sample) carries across `SoundWrite` calls so interpolation is
-  continuous across block boundaries.
-
-`SoundBufferAvail` scales the free frames by `m_nResampleStep` (inputRate/44100
-in 16.16, the frames-per-input reciprocal) for both regions, so the APU
-generates the right number of input samples and does not over-generate and buzz.
-Any tiny rate error cannot accumulate: the loop is closed - the APU generates
-`min(room, n)` - so the queue level feeds back into how much is asked for
-(measured drift is ~1 sample in 10 s for PAL).
-
-Switching NTSC<->PAL while docked reopens the device (the input rate, stored in
-`m_nSoundRate`, changes) through the existing bounded `SoundClose` (which waits
-out `IsActive()` so the DMA is not torn down mid-transfer). Undocked, none of
-this runs and the PWM path is unchanged.
-
-**MHS35 note:** docked audio moves to HDMI even though the MHS35 keeps its panel
-*and* its analog jack - a monitor with no speakers means silence there. Making
-HDMI-audio GamePi20-only, or feeding both jack and HDMI, is a small change if it
-ever matters.
-
-### Not done yet
-
-- **MHS35 aspect ratio.** Currently fills 480x320. This is really an *NTSC*
-  problem, because NTSC and PAL differ in pixel aspect:
-  - **PAL** pixels are wide (~1.39), so 256x240 is ~1.48 - almost exactly the
-    panel's 3:2. Filling gives ~1.41, only ~1.4% off (invisible). And PAL runs
-    at 50 Hz (20 ms budget), so the ~19.7 ms full-panel transfer at 125 MHz
-    *fits* - PAL already gets full screen + correct aspect + 50 Hz. No change
-    wanted.
-  - **NTSC** pixels are near-square (~1.14, or 1.25 by the 4:3 convention), so
-    filling stretches it ~12-23% too wide, and the 19.7 ms transfer overruns
-    the 16.64 ms (60 Hz) budget -> ~30 Hz.
-  So the fixes are NTSC-only. Two options:
-  - **Pillar-box 400x300** (`NES_OUT_WIDTH/HEIGHT` in the MHS35 branch): correct
-    4:3 *and* 60 Hz at the safe 125 MHz, with ~40 px side / 10 px top-bottom
-    bars. Two-line change. (416x312 would fill more but needs ~128 MHz, above
-    this panel's safe ceiling - 133 MHz white-screened.)
-  - **Per-region aspect** (the nice one): the port already knows NTSC vs PAL, so
-    fill the panel for PAL (correct, 50 Hz) and pillar-box to 4:3 for NTSC
-    (correct, 60 Hz) - both regions correct automatically. Needs
-    `NES_OUT_WIDTH/HEIGHT` to become runtime values chosen at ROM load rather
-    than compile-time macros (they feed the scaler tables, the SetArea window
-    and the offsets), so a bigger change than the two-liner.
-  Cropping the NES to fill at correct aspect is out: on a *wider* panel that
-  means cropping top/bottom (~27 rows), which clips status bars, and it does not
-  help 60 Hz anyway (a filled panel always transfers the full 480x320).
-- Save states (a full machine snapshot, as opposed to the cart battery above).
-  The core has no interface for it: `A/X/Y/SP/F` are file-scope in `K6502.cpp`
-  and not in `K6502.h`; `ROMBANK`/`PPUBANK`/`SRAMBANK` are raw pointers that
-  have to be stored as offsets and re-derived; and each of the 137 mappers
-  keeps private globals (`Map4_Regs`, `Map4_IRQ_Cnt`, …) with no common save
-  hook, so it would have to be done per mapper. Mappers 0–4 cover most of the
-  library. `ChrBuf` need not be saved — set `ChrBufUpdate = 0xFF` and let it
-  regenerate.
-- An on-screen volume indicator (X and Y are the only spare buttons).
-- **Persisting the volume**, which currently resets to `VOLUME_DEFAULT` every
-  boot. Designed but not written; the shape it should take:
-
-  Kernel side, not the InfoNES platform layer — `CKernel` already owns both
-  `m_nVolume` and the FATFS mount, so routing it through `GamePi20.h` would
-  drag it across the bridge for nothing.
-
-  Text `key=value` at `SD:/settings.txt`. `FF_USE_STRFUNC` is 1, so `f_printf`
-  and `f_gets` are there and no parser is needed; the root of the card puts it
-  beside `config.txt` for editing over USB transfer mode; and it extends to a
-  last-played ROM or a brightness without a format change.
-
-  **Flush lazily, not on change.** Holding TR from 0 to 100 is twenty steps in
-  a few seconds. Mark dirty and write from the once-a-second branch already in
-  `WaitForNextFrame()` (`m_nFramesThisSecond == 0`, where the clock is
-  re-aimed), so it is at most one write a second and only after a real change.
-
-  **No `.tmp` and rename, unlike the SRAM path** - deliberately. That protects
-  8 KB of irreplaceable progress; this is twenty bytes recreated with two
-  button presses, in a single sector, behind a one second window. Writing in
-  place is right, and duplicating the crash-safe dance would be cargo cult.
-
-  Load after the mount and before `SoundOpen()`, clamped to `VOLUME_MAX` so a
-  hand-edited file cannot hand the mixer a silly number.
-
-  Persist the volume but **not** the mute: booting silent with no on-screen
-  indicator reads as broken hardware, and mute is one chord to restore.
+**Two larger ideas, assessed 2026-12-14 and deferred:**
+
+- **A PC test harness** in `software/infones/host/`: the shared core plus a
+  headless implementation of the 13 `InfoNES_System.h` functions, with
+  scripted presses, per-frame hashes and PPM/WAV dumps, after
+  `~/Source/circle-libretro/host/` (whose code does not carry over: it drives
+  libretro cores). Moving the 2A03 mixer and the scaler out of `main.cpp`
+  would let both builds share them. It would catch core, mapper and APU
+  regressions (the upstream pAPU fixes could have been checked as a WAV),
+  but not timing or hardware bugs like the SPI mode or the blocking pad
+  retry; those stay with the `I2S_DEBUG` build on the board. The old
+  `software/infones/linux/` port is GTK 1 and not a usable start.
+- **A `PICOCALC` target**, instead of continuing the shapones fork there
+  (mappers 0-4 only, ROMs over ~258 KB through a PSRAM bank cache).
+  `~/Source/pico-snes/platform/rp2350/picocalc/` is the hardware reference
+  (PIO SPI panel at 75 MHz, I2C keyboard, stereo PWM on GP26/27, SD on its
+  own spi0). The ResTouch frame-buffer path should fit as is: 320x232
+  centred on the 320x320 panel is 15.84 ms, 60 fps without interlacing, with
+  the frame DMA paced by the PIO's DREQ. Given up against shapones: its save
+  states and its PPU on a second core.

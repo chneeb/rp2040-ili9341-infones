@@ -152,7 +152,7 @@
  * not fix it, and neither does any other single number — which is why x17,
  * x14 and x11 all sounded much the same.
  *
- * For contrast the Circle port sums the raw buffers, leaving noise at 1/17 of
+ * For contrast the old Circle port summed the raw buffers, leaving noise at 1/17 of
  * a pulse purely because that is the ratio of their native ranges. It does not
  * sound harsh, but it is 11x quieter than the chip rather than right.
  *
@@ -191,7 +191,7 @@ static constexpr ApuMixTables apuMix = makeApuMixTables();
  * it is sampled far below its own rate and aliases into broadband hiss.
  * Correct amplitude, wrong spectrum — which at full level is heard as brushy
  * percussion over everything, and is why no amount of re-weighting the mix
- * fixed it. 10 is the level the Circle port arrives at by accident and the
+ * fixed it. 10 is the level the old Circle port arrived at by accident and the
  * value confirmed by ear here; raising pAPU_QUALITY would attack the cause
  * rather than the symptom, at double the APU cost on core0.
  * Per build: cmake .. -DAPU_MIX_NOISE_PERCENT=<n>. */
@@ -621,7 +621,7 @@ uint32_t getCurrentNVRAMAddr()
  *
  * On the card the file is written to a .tmp and swapped in, never over the
  * .sav in place, so a power cut costs at worst a few seconds of progress
- * (the Circle port's scheme; loading falls back to the .tmp). */
+ * (the old Circle port's scheme; loading falls back to the .tmp). */
 
 static bool sdMounted = false;       /* set by main() */
 static bool nvramActive = false;     /* a battery game is loaded */
@@ -1338,7 +1338,7 @@ static void __not_in_flash_func(blink_led)(void)
 /* Region timing. InfoNES itself has no PAL support — the core always runs 262
  * scanlines — so a PAL ROM would otherwise be paced at the NTSC rate and play
  * about 20% fast, music included. The platform layer corrects most of that
- * with two numbers, exactly as the Circle port does.
+ * with two numbers, exactly as the old Circle port did.
  *
  * The sound rate is not optional and not obvious: the APU emits a fixed number
  * of samples per *emulated* frame, so pacing at 50 Hz produces five sixths as
