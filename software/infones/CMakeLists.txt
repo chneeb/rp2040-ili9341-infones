@@ -120,8 +120,10 @@ elseif(HARDWARE_TARGET STREQUAL "PICO_RESTOUCH")
     # Output gain after DC removal; saturates rather than wrapping. Only a
     # default: a plain set() here would shadow -DI2S_GAIN_PERCENT=<n> from the
     # command line (a cache variable), silently ignoring it.
+    # 50: full scale sounded harsh through the Pico Audio's line output (the
+    # mixer itself cannot clip); half sounded better by ear (2026-12-15).
     if(NOT DEFINED I2S_GAIN_PERCENT)
-        set(I2S_GAIN_PERCENT "100")
+        set(I2S_GAIN_PERCENT "50")
     endif()
 
 elseif(HARDWARE_TARGET STREQUAL "WAVESHARE_LCD13")

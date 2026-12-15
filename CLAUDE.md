@@ -204,10 +204,24 @@ ROM's 16 byte header, with the shared reader in `NesRegion.h`:
 **The sound rate is not optional and not obvious.** The APU emits a fixed
 number of samples per *emulated* frame, so pacing at 50 Hz produces five
 sixths as many samples a second. Left at 22050 that is a permanent underrun;
-opening the DAC at five sixths balances it *and* fixes the pitch in one
-stroke, since samples computed for 22050 played at 18350 come out a factor
-0.8322 lower against the 0.8321 a PAL game wants. Same reasoning as
-the old Circle port's.
+opening the DAC at five sixths balances it, and slows everything frame-based
+(tempo, envelopes, length counters) to PAL's rate along with it.
+
+**But pitch does not follow the frame rate; it follows the CPU clock.** A
+note is clock / (16 (t+1)), and PAL's 1.662607 MHz is 0.929 of NTSC's
+1.789773 MHz, not 0.832. Slowing the stream alone left every note ~1.9
+semitones flat (10%). Until 2026-12-15 this file claimed 0.832 was what a
+PAL game wants; that reasoning, carried over from the old Circle port, was
+wrong. `InfoNES_pAPUSetRegion()` (`InfoNES_pAPU.cpp`, called from
+`applyRegionTiming()`) now scales the APU's pitch constants and DMC cycle
+rate to the region's clock and the rate the stream is really played at
+(x1.116 for PAL at 18350; exactly 1 for NTSC), and swaps in PAL's noise and
+DMC period tables, as fceumm does (`PALNoiseFreqTable`, `PALDMCTable`). Dendy
+gets its 1.773448 MHz clock with the NTSC tables. The same correction holds
+on every sink, the HDMI resampler included.
+Built for all six targets; on the ResTouch (2026-12-15) the sound "somehow
+better" by ear, heard together with the gain change below, so neither is
+separately confirmed. The pitch itself was not measured.
 
 Applied at game start (before `AUDIO_CORE_START()`, so core1 opens the DAC at
 the right rate) and reset to NTSC when the menu comes back.
@@ -220,10 +234,14 @@ place at any time, from either core, and even before `audio_init()` has run
 PAL game cannot race). GAMEPI20 has `DISABLE_AUDIO`, where it is a no-op on an
 uninitialised slice — that target's game speed is still corrected.
 
-**Detection believes only a NES 2.0 header**, because
-iNES 1.0's PAL bit is clear on practically every dump, so
-reading it would mislabel more often than it helps. An undetected PAL ROM runs
-exactly as it did before. Check a file with `xxd -l 16 game.nes` — byte 7 bits
+**Detection: a NES 2.0 header, else the file name.** iNES 1.0's PAL bit is
+clear on practically every dump, so it is never read. For an iNES 1.0 file
+`NesRegionFromName()` looks at the parenthesised release tags as fceumm does
+(`ines.c`): `(E)`, `(Europe)`, `(PAL)`, `(Australia)`, `(Germany)` and the
+like mean PAL, unless the same group also names USA, Japan or World
+(`(USA, Europe)` stays unknown). fceumm also has a CRC database of known PAL
+dumps (`ines-correct.h`), which is not ported. The TAR flow passes no name.
+An undetected PAL ROM runs exactly as it did before. Check a file with `xxd -l 16 game.nes` — byte 7 bits
 2–3 must be 2, then byte 12 bits 0–1 are the region. The region is logged at
 game start: `Region: P — frame 19997 us, audio 18350 Hz`.
 
@@ -243,7 +261,7 @@ old `R` (directories keep `D`), read once per file in `RomLister::list()` —
 | `P` | PAL — paced at 50 Hz, see [Region](#region-ntsc-and-pal) |
 | `M` | multi-region |
 | `D` | Dendy |
-| `?` | iNES 1.0 header: **not known** |
+| `?` | iNES 1.0 header and no region tag in the file name: **not known** |
 
 `?` rather than `N` for an unknown region is the whole point of the column:
 most dumps are iNES 1.0, so calling them NTSC would put a confident letter on
@@ -651,9 +669,19 @@ any gain is applied: gaining about 128 pushes a quiet passage (which sits near
 0) *further* below the rail, so everything clamps to 0 and the output becomes a
 hard-clipped square — loud and buzzy, which is exactly how the first attempt
 sounded. So the I2S path tracks the DC with a one-pole filter (shift 7, ~27 Hz
-corner at 22050), subtracts it, and applies `I2S_GAIN_PERCENT` (default 100 —
-the plain normalised average, which cannot clip) to what is left, centred on
-128. Raise it if a particular setup is too quiet. `i2s_fill()` then expands the byte to signed
+corner at 22050), subtracts it, and applies `I2S_GAIN_PERCENT` to what is left, centred on
+128. At 100 the mixer's output spans the full 16 bits and cannot clip
+digitally (the 2A03 tables top out at 32767 together, and the DC is removed
+first); typical music sits 6-12 dB below that.
+
+**PICO_RESTOUCH defaults to 50** (2026-12-15): at 100 the sound was loud and
+harsh, possibly clipping in the Pico Audio's analog output stage; at 50 it
+sounded better by ear. Other I2S targets keep 100. fceumm leaves headroom the
+same way (its output is 3/4 of full scale by default, `filter.c`). If 50
+ever still sounds harsh, the remaining suspect is aliasing: square-wave
+harmonics above 11 kHz folding back at 22050 Hz, which only a higher
+`pAPU_QUALITY` (or band-limited synthesis, as fceumm's high-quality mode)
+removes. `i2s_fill()` then expands the byte to signed
 16-bit in both I2S channels.
 
 `I2S_DEBUG` (a CMake option: `cmake .. -DI2S_DEBUG=1`) prints **every 5 s**
@@ -742,8 +770,8 @@ same monitor accepts it; some TVs may not. Keeping 60 Hz and repeating every
 fifth frame is not an option here: there is no frame buffer to repeat from.
 The resampler's base ratio is scaled by 525/630 along with it, because the
 APU makes a fixed number of samples per emulated frame and the fill-level
-steering only reaches a few percent. That lowers the pitch to 0.833, against
-the 0.832 PAL wants. Measured on SMB3 (PAL): 50.00 fps, 0 late rows, no
+steering only reaches a few percent. The APU's pitch is corrected for that
+slower playback like on the other targets (see [Region](#region-ntsc-and-pal)). Measured on SMB3 (PAL): 50.00 fps, 0 late rows, no
 underruns, core 0 idle 35%. Detection is the shared `NesRegion.h`, so an
 iNES 1.0 PAL dump (`?` in the menu) still runs at 60.
 
@@ -871,7 +899,7 @@ GAMEPI20 also defines `DISPLAY_INVERT` (sent as `DCS_ENTER_INVERT_MODE`) — the
 | `AUDIO_PIN` | PWM audio output GPIO. Per-target; default GP7. GAMEPI20 sets GP18 (earphone jack). |
 | `I2S_AUDIO` | Use the external I2S DAC (PIO+DMA) instead of PWM. Set by `AUDIO_OUTPUT=I2S`. |
 | `I2S_DATA_PIN` / `I2S_CLOCK_PIN_BASE` | I2S DIN, and BCK (=base) / LRCK (=base+1, must be consecutive). |
-| `I2S_GAIN_PERCENT` | I2S output gain applied after DC removal, saturating. Default 100. Per-target value is a default only, so `-DI2S_GAIN_PERCENT=<n>` wins. |
+| `I2S_GAIN_PERCENT` | I2S output gain applied after DC removal, saturating. Default 100; PICO_RESTOUCH 50. Per-target value is a default only, so `-DI2S_GAIN_PERCENT=<n>` wins. |
 | `DISABLE_AUDIO` | Short-circuit `InfoNES_SoundOutput` and skip `multicore_launch_core1` — emulator runs silent. Used by GAMEPI20 while the GP18 audio is being investigated. |
 | `FLASHFS_ENABLED` | Compile and link `drivers/flashfs/`; `sdcard.c` dispatches FatFs drive 1 to it. GAMEPI20 only. |
 | `FLASHFS_BASE_ADDR` / `FLASHFS_SIZE_BYTES` | XIP address and byte size of the flash-resident FAT32 image. GAMEPI20: `0x10200000` / 14 MB. |

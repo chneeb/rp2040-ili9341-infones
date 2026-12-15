@@ -446,6 +446,15 @@ DWORD __not_in_flash_func(ApuNoiseFreq)[16] =
     {
         4, 8, 16, 32, 64, 96, 128, 160,
         202, 254, 380, 508, 762, 1016, 2034, 4068};
+static const DWORD ApuNoiseFreqNTSC[16] =
+    {
+        4, 8, 16, 32, 64, 96, 128, 160,
+        202, 254, 380, 508, 762, 1016, 2034, 4068};
+/* In PAL CPU cycles, as fceumm's PALNoiseFreqTable */
+static const DWORD ApuNoiseFreqPAL[16] =
+    {
+        4, 8, 14, 30, 60, 88, 118, 148,
+        188, 236, 354, 472, 708, 944, 1890, 3778};
 
 /*-------------------------------------------------------------------*/
 /* DMC Transfer Clocks Table                                          */
@@ -454,6 +463,30 @@ DWORD __not_in_flash_func(ApuDpcmCycles)[16] =
     {
         428, 380, 340, 320, 286, 254, 226, 214,
         190, 160, 142, 128, 106, 85, 72, 54};
+static const DWORD ApuDpcmCyclesNTSC[16] =
+    {
+        428, 380, 340, 320, 286, 254, 226, 214,
+        190, 160, 142, 128, 106, 85, 72, 54};
+/* In PAL CPU cycles, as fceumm's PALDMCTable */
+static const DWORD ApuDpcmCyclesPAL[16] =
+    {
+        398, 354, 316, 298, 276, 236, 210, 198,
+        176, 148, 132, 118, 98, 78, 66, 50};
+
+/*-------------------------------------------------------------------*/
+/* Region: the CPU clock the pitch follows (InfoNES_pAPUSetRegion)    */
+/*-------------------------------------------------------------------*/
+#define APU_CPU_HZ_NTSC 1789773u
+static DWORD ApuRegionCpuHz = APU_CPU_HZ_NTSC;
+static DWORD ApuRegionPlayedRate = 0; /* 0: the quality table's own rate */
+static bool ApuRegionPalTables = false;
+
+void InfoNES_pAPUSetRegion(DWORD cpu_hz, DWORD played_rate, bool pal_tables)
+{
+  ApuRegionCpuHz = cpu_hz;
+  ApuRegionPlayedRate = played_rate;
+  ApuRegionPalTables = pal_tables;
+}
 
 /*-------------------------------------------------------------------*/
 /* Phase increment for a pulse channel at the given period            */
@@ -1204,6 +1237,25 @@ void InfoNES_pAPUInit(void)
   ApuCyclesPerSample = ApuQual[ApuQuality].cycles_per_sample;
   ApuSampleRate = ApuQual[ApuQuality].sample_rate;
   ApuCycleRate = ApuQual[ApuQuality].cycle_rate;
+
+  /* The magics and the cycle rate are CPU clocks per output sample. The
+     quality table assumes the NTSC clock and playback at ApuSampleRate;
+     scale them to the region's clock and the rate the platform really plays
+     at. NTSC at the table's rate is a factor of exactly 1. PAL paced at
+     50 Hz and played at 18350 is 1662607/18350 against 1789773/22050:
+     x1.116, the 0.929 of PAL's clock instead of the 0.832 playing slower
+     alone would give. Once per game, so double is fine. */
+  {
+    DWORD played = ApuRegionPlayedRate ? ApuRegionPlayedRate : ApuSampleRate;
+    double k = ((double)ApuRegionCpuHz * ApuSampleRate) /
+               ((double)APU_CPU_HZ_NTSC * played);
+    ApuPulseMagic = (DWORD)(ApuPulseMagic * k + 0.5);
+    ApuTriangleMagic = (DWORD)(ApuTriangleMagic * k + 0.5);
+    ApuNoiseMagic = (DWORD)(ApuNoiseMagic * k + 0.5);
+    ApuCycleRate = (DWORD)(ApuCycleRate * k + 0.5);
+    memcpy(ApuNoiseFreq, ApuRegionPalTables ? ApuNoiseFreqPAL : ApuNoiseFreqNTSC, sizeof(ApuNoiseFreq));
+    memcpy(ApuDpcmCycles, ApuRegionPalTables ? ApuDpcmCyclesPAL : ApuDpcmCyclesNTSC, sizeof(ApuDpcmCycles));
+  }
 
   InfoNES_SoundOpen((ApuSamplesPerSync16 + 65535) >> 16, ApuSampleRate);
 

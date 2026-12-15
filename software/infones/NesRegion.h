@@ -48,6 +48,63 @@ static inline enum TNesRegion NesRegionFromHeader (const unsigned char *pHeader)
 	}
 }
 
+// For an iNES 1.0 header, the file name: the release tags dump sets put in
+// parentheses, as fceumm does it (ines.c). "(E)", "(Europe)", "(PAL)",
+// "(Germany)", "(Australia)" and the like mean PAL; a group that also names
+// USA, Japan or World ("(USA, Europe)") does not, since those carts are
+// NTSC-timed or work on both. Anything else stays Unknown.
+static inline int NesRegionTagIs_ (const char *p, const char *pEnd, const char *pTag)
+{
+	while (p < pEnd && *pTag)
+	{
+		char c = *p++, t = *pTag++;
+		if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+		if (t >= 'A' && t <= 'Z') t += 'a' - 'A';
+		if (c != t) return 0;
+	}
+	return p == pEnd && !*pTag;
+}
+
+static inline enum TNesRegion NesRegionFromName (const char *pName)
+{
+	static const char *const PalTags[] = {
+		"E", "Europe", "PAL", "A", "Australia", "UK", "F", "France",
+		"G", "Germany", "I", "Italy", "S", "Spain", "Sw", "Sweden",
+		"Scandinavia", "Netherlands", 0 };
+	static const char *const NtscTags[] = { "U", "USA", "J", "Japan", "World", "JU", "UE", 0 };
+
+	if (!pName) return NesRegionUnknown;
+	for (const char *p = pName; *p; p++)
+	{
+		if (*p != '(') continue;
+		int pal = 0, ntsc = 0;
+		const char *q = p + 1;
+		for (;;)	// tokens separated by ',' up to ')'
+		{
+			while (*q == ' ') q++;
+			const char *t = q;
+			while (*q && *q != ',' && *q != ')') q++;
+			const char *e = q;
+			while (e > t && e[-1] == ' ') e--;
+			for (int i = 0; PalTags[i]; i++) pal |= NesRegionTagIs_(t, e, PalTags[i]);
+			for (int i = 0; NtscTags[i]; i++) ntsc |= NesRegionTagIs_(t, e, NtscTags[i]);
+			if (*q != ',') break;
+			q++;
+		}
+		if (*q != ')') return NesRegionUnknown;	// unclosed
+		if (pal && !ntsc) return NesRegionPAL;
+		p = q;
+	}
+	return NesRegionUnknown;
+}
+
+// The header if it says, else the name.
+static inline enum TNesRegion NesRegionOf (const unsigned char *pHeader, const char *pName)
+{
+	enum TNesRegion r = NesRegionFromHeader(pHeader);
+	return r != NesRegionUnknown ? r : NesRegionFromName(pName);
+}
+
 // One character for the ROM list. '?' rather than 'N' for an iNES 1.0 header:
 // calling an unknown region NTSC would hide exactly the case worth seeing,
 // which is a PAL game the header never admitted to.

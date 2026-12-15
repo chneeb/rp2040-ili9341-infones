@@ -152,6 +152,16 @@ void ApuWriteControl(WORD addr, BYTE value);
   }
 
 void InfoNES_pAPUInit(void);
+
+/* The console the APU sounds like, set by the platform before the game is
+   loaded (InfoNES_pAPUInit() applies it). Note pitch follows the CPU clock,
+   not the frame rate: a PAL game paced at 50 Hz and played back slower must
+   still sound at the PAL clock's pitch.
+     cpu_hz      1789773 NTSC, 1662607 PAL, 1773448 Dendy
+     played_rate the rate the platform really plays the stream at (22050,
+                 or 18350 when it paces at 50 Hz)
+     pal_tables  PAL noise and DMC period tables (PAL, not Dendy) */
+void InfoNES_pAPUSetRegion(DWORD cpu_hz, DWORD played_rate, bool pal_tables);
 void InfoNES_pAPUDone(void);
 void InfoNES_pAPUVsync(void);
 void InfoNES_pAPUHsync(bool enabled);

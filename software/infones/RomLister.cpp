@@ -107,7 +107,7 @@ namespace Frens
 				UINT read = 0;
 				if (f_read(&fil, header, sizeof(header), &read) == FR_OK && read == sizeof(header))
 				{
-					entries[i].Region = NesRegionChar(NesRegionFromHeader(header));
+					entries[i].Region = NesRegionChar(NesRegionOf(header, entries[i].Path));
 				}
 				f_close(&fil);
 			}

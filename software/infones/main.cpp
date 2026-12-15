@@ -1358,24 +1358,39 @@ static void __not_in_flash_func(blink_led)(void)
 static uint32_t nes_frame_period_us = NES_FRAME_PERIOD_NTSC_US;
 static int      nes_audio_rate      = NES_AUDIO_RATE_NTSC;
 
-/* Pick the pacing for the ROM about to run, from its 16 byte iNES header.
- * Detection believes only a NES 2.0 header (see NesRegion.h) — an undetected
- * PAL ROM behaves exactly as it did before, which is the safe way to be wrong.
+/* Pick the pacing for the ROM about to run, from its 16 byte iNES header,
+ * or for an iNES 1.0 one from release tags in the file name, "(E)",
+ * "(Europe)" and the like (see NesRegion.h; the TAR flow has no name). An
+ * undetected PAL ROM behaves exactly as it did before, which is the safe way
+ * to be wrong.
  *
  * The audio rate has to follow the pacing or the output starves. Both sinks
  * can: the I2S device is opened per game, and the PWM rate is only a slice
  * clock divider (audio_set_rate), changeable at any time. */
-static void applyRegionTiming(const uint8_t *rom)
+static void applyRegionTiming(const uint8_t *rom, const char *name = nullptr)
 {
     nes_frame_period_us = NES_FRAME_PERIOD_NTSC_US;
     nes_audio_rate      = NES_AUDIO_RATE_NTSC;
 
-    enum TNesRegion region = rom ? NesRegionFromHeader(rom) : NesRegionNTSC;
+    enum TNesRegion region = rom ? NesRegionOf(rom, name) : NesRegionNTSC;
     if (region == NesRegionPAL || region == NesRegionDendy)
     {
         nes_frame_period_us = NES_FRAME_PERIOD_PAL_US;
         nes_audio_rate      = NES_AUDIO_RATE_PAL;
     }
+
+    /* Pitch follows the CPU clock, not the frame rate. Playing the stream at
+     * 18350 slows everything by 0.832, which is right for tempo but leaves
+     * notes ~1.9 semitones flat: PAL's clock is only 0.929 of NTSC's. The APU
+     * corrects for the difference (and takes PAL's noise and DMC tables).
+     * On DISPLAY_DVI the HDMI resampler plays 367.5 samples per 49.95 Hz
+     * frame, 18357 a second, close enough to the same figure. */
+    if (region == NesRegionPAL)
+        InfoNES_pAPUSetRegion(1662607, NES_AUDIO_RATE_PAL, true);
+    else if (region == NesRegionDendy)
+        InfoNES_pAPUSetRegion(1773448, NES_AUDIO_RATE_PAL, false);
+    else
+        InfoNES_pAPUSetRegion(1789773, NES_AUDIO_RATE_NTSC, false);
 
 #ifdef DISPLAY_DVI
     /* The HDMI frame paces the emulator, so a PAL game needs a 50 Hz one:
@@ -2750,7 +2765,7 @@ int main()
         }
         printf("Now playing: %s\n", selectedRom);
         romSelector_.init(NES_FILE_ADDR);
-        applyRegionTiming(romSelector_.getCurrentROM());
+        applyRegionTiming(romSelector_.getCurrentROM(), selectedRom);
         AUDIO_CORE_START();
         InfoNES_Main();
         AUDIO_CORE_STOP();
