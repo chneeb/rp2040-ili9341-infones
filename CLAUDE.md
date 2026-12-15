@@ -178,6 +178,19 @@ them. `nunchuck_init_step()` now sends one write per frame instead, so the
   ceiling is lower and always was: at the RP2040's 63 MHz SPI a full 320-wide
   frame is 18.8 ms against a 16.64 ms budget, so 60 fps was never reachable
   there whatever the transfer looks like.
+- **PICO_RESTOUCH on an RP2040 (a plain Pico on the ResTouch board)
+  builds but has not been run** (`-DPICO_BOARD=pico
+  -DHARDWARE_TARGET=PICO_RESTOUCH`, checked 2026-12-15: 197 KB of data+bss).
+  Pins, flash (2 MB holds the 1 MB ROM region and the save slots), sound,
+  menu, saves and uf2loader carry over. What does not: no frame buffer, so
+  the per-scanline path; 252 MHz, so a 63 MHz link; a 320x232 frame is
+  18.85 ms against NTSC's 16.64. Expect ~50-53 fps on NTSC games, with the
+  audio short (crackle) since the throttle paces the emulator, as on the
+  ResTouch before the mode 3 fix; PAL (20 ms) is closer but tight once the
+  line gaps count. Two ways to 60, neither done: **1:1, 256 wide**
+  (256x232 = 15.1 ms, black bars at the sides) as an RP2040-only option;
+  or **300 MHz** for a 75 MHz link, an overclock not every RP2040 survives.
+  The simple answer is a Pico 2.
 - **Build all five targets after touching the video path.** The frame-buffer
   change was validated on two RP2350 targets and silently broke the RP2040 one
   for four commits; `-DPICO_BOARD=pico -DHARDWARE_TARGET=ORIGINAL_RP2040` is
